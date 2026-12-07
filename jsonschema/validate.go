@@ -34,10 +34,7 @@ func isValidSchemaVersion(version string) bool {
 // Validate validates the instance, which must be a JSON value, against the schema.
 // It returns nil if validation is successful or an error if it is not.
 // If the schema type is "object", instance should be a map[string]any.
-//
-// If a reference cycle would apply a schema to an instance it is already being
-// applied to, as {"$ref": "#"} does, that inner application fails. Keywords
-// such as "not" and "anyOf" treat the failure like any other.
+// A reference cycle on the same instance, as in {"$ref": "#"}, counts as a failure.
 func (rs *Resolved) Validate(instance any) error {
 	if s := rs.root.Schema; !isValidSchemaVersion(s) {
 		return fmt.Errorf("cannot validate version %s, supported versions: draft-07 and draft 2020-12", s)
@@ -82,10 +79,7 @@ type state struct {
 	// These are the "dynamic scopes" used to resolve dynamic references.
 	// https://json-schema.org/draft/2020-12/json-schema-core#scopes
 	stack []*Schema
-	// instanceStart is the index in stack of the first schema applied to the
-	// current instance, so stack[instanceStart:] holds every schema now being
-	// applied to it. validateChild moves it when validation descends into an
-	// array item, property value or property name.
+	// stack[instanceStart:] holds the schemas being applied to the current instance.
 	instanceStart int
 }
 
@@ -93,11 +87,7 @@ type state struct {
 func (st *state) validate(instance reflect.Value, schema *Schema, callerAnns *annotations) (err error) {
 	defer wrapf(&err, "validating %s", st.rs.schemaString(schema))
 
-	// Applying a schema to an instance it is already being applied to means a
-	// reference cycle, whose result the spec leaves undefined. Following it
-	// usually recurses until the stack overflows, which kills the process, so
-	// fail instead.
-	// See https://json-schema.org/draft/2020-12/json-schema-core#section-9.4.1.
+	// Following a reference cycle can recurse until the stack overflows.
 	if slices.Contains(st.stack[st.instanceStart:], schema) {
 		return errors.New("reference cycle: schema is already being applied to this instance")
 	}
@@ -658,8 +648,7 @@ func (st *state) validate(instance reflect.Value, schema *Schema, callerAnns *an
 	return nil
 }
 
-// validateChild validates a child of the current instance, meaning an array
-// item, a property value or a property name, against schema.
+// validateChild validates an array item, property value or property name.
 func (st *state) validateChild(instance reflect.Value, schema *Schema) error {
 	start := st.instanceStart
 	st.instanceStart = len(st.stack)

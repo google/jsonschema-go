@@ -127,9 +127,7 @@ func TestValidateRefCycle(t *testing.T) {
 		data    string
 		wantErr string // empty if data is valid
 	}{
-		// Each of these schemas reaches itself again on the same instance.
-		// Before cycles were detected, they overflowed the stack, which killed
-		// the process.
+		// These used to overflow the stack.
 		{"$ref", `{"$ref": "#"}`, `42`, "reference cycle"},
 		{
 			"$ref through $defs",
@@ -143,7 +141,7 @@ func TestValidateRefCycle(t *testing.T) {
 		{"oneOf", `{"oneOf": [{"$ref": "#"}]}`, `42`, "oneOf: did not validate"},
 		{"then", `{"if": {}, "then": {"$ref": "#"}}`, `42`, "reference cycle"},
 		{
-			// "properties" runs first, so validating a child must not hide the cycle.
+			// The cycle must be found after a child was validated.
 			"dependentSchemas after properties",
 			`{"properties": {"a": {}}, "dependentSchemas": {"a": {"$ref": "#"}}}`,
 			`{"a": 1}`, "reference cycle",
@@ -153,12 +151,11 @@ func TestValidateRefCycle(t *testing.T) {
 			`{"$schema": "http://json-schema.org/draft-07/schema#", "dependencies": {"a": {"$ref": "#"}}}`,
 			`{"a": 1}`, "reference cycle",
 		},
-		// The inner application fails like any other subschema, so these pass.
+		// A cycle fails like any other subschema.
 		{"not", `{"not": {"$ref": "#"}}`, `42`, ""},
 		{"anyOf with another branch", `{"anyOf": [{"$ref": "#"}, {}]}`, `42`, ""},
 		{
-			// Following the cycle would end: on the second pass the dynamic scope
-			// holds c, so "if" passes. It fails anyway, as every cycle does.
+			// Following this cycle would terminate, but it is still a cycle.
 			"cycle that grows the dynamic scope",
 			`{
 				"$id": "https://example.com/a",
@@ -171,7 +168,7 @@ func TestValidateRefCycle(t *testing.T) {
 			`42`, "reference cycle",
 		},
 
-		// Applying a schema again to a child instance is recursion, not a cycle.
+		// Recursion into a child instance is not a cycle.
 		{"properties", `{"properties": {"a": {"$ref": "#"}}}`, `{"a": {"a": 1}}`, ""},
 		{"patternProperties", `{"patternProperties": {"^a$": {"$ref": "#"}}}`, `{"a": {"a": 1}}`, ""},
 		{"additionalProperties", `{"additionalProperties": {"$ref": "#"}}`, `{"a": {"a": 1}}`, ""},
@@ -197,8 +194,7 @@ func TestValidateRefCycle(t *testing.T) {
 			`[0, [0, [0]]]`, "",
 		},
 		{
-			// l is applied to the outer object and, through m's dependentSchemas,
-			// again to the inner one, after m has validated a child of its own.
+			// l is applied in place to the inner object as well.
 			"schema of an ancestor applied in place",
 			`{
 				"$ref": "#/$defs/l",
