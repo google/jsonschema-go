@@ -120,6 +120,129 @@ func TestValidateErrors(t *testing.T) {
 	}
 }
 
+func TestValidateRefCycle(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		schema  string
+		data    string
+		wantErr string // empty if data is valid
+	}{
+		// Each of these schemas reaches itself again on the same instance.
+		// Before cycles were detected, they overflowed the stack, which killed
+		// the process.
+		{"$ref", `{"$ref": "#"}`, `42`, "reference cycle"},
+		{
+			"$ref through $defs",
+			`{"$ref": "#/$defs/a", "$defs": {"a": {"$ref": "#/$defs/b"}, "b": {"$ref": "#/$defs/a"}}}`,
+			`42`, "reference cycle",
+		},
+		{"lexical $dynamicRef", `{"$dynamicRef": "#"}`, `42`, "reference cycle"},
+		{"dynamic $dynamicRef", `{"$dynamicAnchor": "a", "$dynamicRef": "#a"}`, `42`, "reference cycle"},
+		{"allOf", `{"allOf": [{"$ref": "#"}]}`, `42`, "reference cycle"},
+		{"anyOf", `{"anyOf": [{"$ref": "#"}]}`, `42`, "reference cycle"},
+		{"oneOf", `{"oneOf": [{"$ref": "#"}]}`, `42`, "oneOf: did not validate"},
+		{"then", `{"if": {}, "then": {"$ref": "#"}}`, `42`, "reference cycle"},
+		{
+			// "properties" runs first, so validating a child must not hide the cycle.
+			"dependentSchemas after properties",
+			`{"properties": {"a": {}}, "dependentSchemas": {"a": {"$ref": "#"}}}`,
+			`{"a": 1}`, "reference cycle",
+		},
+		{
+			"draft-07 dependencies",
+			`{"$schema": "http://json-schema.org/draft-07/schema#", "dependencies": {"a": {"$ref": "#"}}}`,
+			`{"a": 1}`, "reference cycle",
+		},
+		// The inner application fails like any other subschema, so these pass.
+		{"not", `{"not": {"$ref": "#"}}`, `42`, ""},
+		{"anyOf with another branch", `{"anyOf": [{"$ref": "#"}, {}]}`, `42`, ""},
+		{
+			// Following the cycle would end: on the second pass the dynamic scope
+			// holds c, so "if" passes. It fails anyway, as every cycle does.
+			"cycle that grows the dynamic scope",
+			`{
+				"$id": "https://example.com/a",
+				"$ref": "#/$defs/s",
+				"$defs": {
+					"s": {"if": {"$dynamicRef": "https://example.com/c#y"}, "else": {"$ref": "https://example.com/c"}},
+					"c": {"$id": "https://example.com/c", "$ref": "https://example.com/a#/$defs/s", "$defs": {"y": {"$dynamicAnchor": "y"}}}
+				}
+			}`,
+			`42`, "reference cycle",
+		},
+
+		// Applying a schema again to a child instance is recursion, not a cycle.
+		{"properties", `{"properties": {"a": {"$ref": "#"}}}`, `{"a": {"a": 1}}`, ""},
+		{"patternProperties", `{"patternProperties": {"^a$": {"$ref": "#"}}}`, `{"a": {"a": 1}}`, ""},
+		{"additionalProperties", `{"additionalProperties": {"$ref": "#"}}`, `{"a": {"a": 1}}`, ""},
+		{"unevaluatedProperties", `{"unevaluatedProperties": {"$ref": "#"}}`, `{"a": {"a": 1}}`, ""},
+		{"propertyNames", `{"propertyNames": {"$ref": "#"}}`, `{"a": 1}`, ""},
+		{"prefixItems", `{"prefixItems": [{"$ref": "#"}]}`, `[[1]]`, ""},
+		{"items", `{"items": {"$ref": "#"}}`, `[[1]]`, ""},
+		{"contains", `{"type": ["array", "integer"], "contains": {"$ref": "#"}}`, `[[1]]`, ""},
+		{"unevaluatedItems", `{"unevaluatedItems": {"$ref": "#"}}`, `[[1]]`, ""},
+		{
+			"draft-07 items",
+			`{"$schema": "http://json-schema.org/draft-07/schema#", "items": {"$ref": "#"}}`,
+			`[[1]]`, "",
+		},
+		{
+			"draft-07 items array",
+			`{"$schema": "http://json-schema.org/draft-07/schema#", "items": [{"$ref": "#"}]}`,
+			`[[1]]`, "",
+		},
+		{
+			"draft-07 additionalItems",
+			`{"$schema": "http://json-schema.org/draft-07/schema#", "items": [{}], "additionalItems": {"$ref": "#"}}`,
+			`[0, [0, [0]]]`, "",
+		},
+		{
+			// l is applied to the outer object and, through m's dependentSchemas,
+			// again to the inner one, after m has validated a child of its own.
+			"schema of an ancestor applied in place",
+			`{
+				"$ref": "#/$defs/l",
+				"$defs": {
+					"l": {"properties": {"a": {"$ref": "#/$defs/m"}}},
+					"m": {"properties": {"a": {}}, "dependentSchemas": {"a": {"$ref": "#/$defs/l"}}}
+				}
+			}`,
+			`{"a": {"a": {}}}`, "",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var s Schema
+			if err := json.Unmarshal([]byte(tt.schema), &s); err != nil {
+				t.Fatal(err)
+			}
+			var data any
+			if err := json.Unmarshal([]byte(tt.data), &data); err != nil {
+				t.Fatal(err)
+			}
+			rs, err := s.Resolve(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = rs.Validate(data)
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Errorf("Validate: %v", err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Errorf("Validate returned error %v, want one containing %q", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestValidateDefaultsRefCycle(t *testing.T) {
+	s := &Schema{Ref: "#", Default: mustMarshal(0)}
+	_, err := s.Resolve(&ResolveOptions{ValidateDefaults: true})
+	if want := "reference cycle"; err == nil || !strings.Contains(err.Error(), want) {
+		t.Errorf("Resolve returned error %v, want one containing %q", err, want)
+	}
+}
+
 func TestValidateDefaults(t *testing.T) {
 	s := &Schema{
 		Properties: map[string]*Schema{

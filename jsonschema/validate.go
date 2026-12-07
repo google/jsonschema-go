@@ -34,6 +34,10 @@ func isValidSchemaVersion(version string) bool {
 // Validate validates the instance, which must be a JSON value, against the schema.
 // It returns nil if validation is successful or an error if it is not.
 // If the schema type is "object", instance should be a map[string]any.
+//
+// If a reference cycle would apply a schema to an instance it is already being
+// applied to, as {"$ref": "#"} does, that inner application fails. Keywords
+// such as "not" and "anyOf" treat the failure like any other.
 func (rs *Resolved) Validate(instance any) error {
 	if s := rs.root.Schema; !isValidSchemaVersion(s) {
 		return fmt.Errorf("cannot validate version %s, supported versions: draft-07 and draft 2020-12", s)
@@ -78,11 +82,25 @@ type state struct {
 	// These are the "dynamic scopes" used to resolve dynamic references.
 	// https://json-schema.org/draft/2020-12/json-schema-core#scopes
 	stack []*Schema
+	// instanceStart is the index in stack of the first schema applied to the
+	// current instance, so stack[instanceStart:] holds every schema now being
+	// applied to it. validateChild moves it when validation descends into an
+	// array item, property value or property name.
+	instanceStart int
 }
 
 // validate validates the reflected value of the instance.
 func (st *state) validate(instance reflect.Value, schema *Schema, callerAnns *annotations) (err error) {
 	defer wrapf(&err, "validating %s", st.rs.schemaString(schema))
+
+	// Applying a schema to an instance it is already being applied to means a
+	// reference cycle, whose result the spec leaves undefined. Following it
+	// usually recurses until the stack overflows, which kills the process, so
+	// fail instead.
+	// See https://json-schema.org/draft/2020-12/json-schema-core#section-9.4.1.
+	if slices.Contains(st.stack[st.instanceStart:], schema) {
+		return errors.New("reference cycle: schema is already being applied to this instance")
+	}
 
 	// Maintain a stack for dynamic schema resolution.
 	st.stack = append(st.stack, schema) // push
@@ -323,14 +341,14 @@ func (st *state) validate(instance reflect.Value, schema *Schema, callerAnns *an
 					if i >= instance.Len() {
 						break // shorter is OK
 					}
-					if err := st.validate(instance.Index(i), ischema, nil); err != nil {
+					if err := st.validateChild(instance.Index(i), ischema); err != nil {
 						return err
 					}
 				}
 				anns.noteEndIndex(min(len(schema.ItemsArray), instance.Len()))
 				if schema.AdditionalItems != nil {
 					for i := len(schema.ItemsArray); i < instance.Len(); i++ {
-						if err := st.validate(instance.Index(i), schema.AdditionalItems, nil); err != nil {
+						if err := st.validateChild(instance.Index(i), schema.AdditionalItems); err != nil {
 							return err
 						}
 					}
@@ -338,7 +356,7 @@ func (st *state) validate(instance reflect.Value, schema *Schema, callerAnns *an
 				}
 			} else if schema.Items != nil {
 				for i := 0; i < instance.Len(); i++ {
-					if err := st.validate(instance.Index(i), schema.Items, nil); err != nil {
+					if err := st.validateChild(instance.Index(i), schema.Items); err != nil {
 						return err
 					}
 				}
@@ -351,14 +369,14 @@ func (st *state) validate(instance reflect.Value, schema *Schema, callerAnns *an
 				if i >= instance.Len() {
 					break // shorter is OK
 				}
-				if err := st.validate(instance.Index(i), ischema, nil); err != nil {
+				if err := st.validateChild(instance.Index(i), ischema); err != nil {
 					return err
 				}
 			}
 			anns.noteEndIndex(min(len(schema.PrefixItems), instance.Len()))
 			if schema.Items != nil {
 				for i := len(schema.PrefixItems); i < instance.Len(); i++ {
-					if err := st.validate(instance.Index(i), schema.Items, nil); err != nil {
+					if err := st.validateChild(instance.Index(i), schema.Items); err != nil {
 						return err
 					}
 				}
@@ -369,7 +387,7 @@ func (st *state) validate(instance reflect.Value, schema *Schema, callerAnns *an
 		nContains := 0
 		if schema.Contains != nil {
 			for i := range instance.Len() {
-				if err := st.validate(instance.Index(i), schema.Contains, nil); err == nil {
+				if err := st.validateChild(instance.Index(i), schema.Contains); err == nil {
 					nContains++
 					anns.noteIndex(i)
 				}
@@ -434,7 +452,7 @@ func (st *state) validate(instance reflect.Value, schema *Schema, callerAnns *an
 			// That includes validations by subschemas on the same instance, like allOf.
 			for i := anns.endIndex; i < instance.Len(); i++ {
 				if !anns.evaluatedIndexes[i] {
-					if err := st.validate(instance.Index(i), schema.UnevaluatedItems, nil); err != nil {
+					if err := st.validateChild(instance.Index(i), schema.UnevaluatedItems); err != nil {
 						return err
 					}
 				}
@@ -469,7 +487,7 @@ func (st *state) validate(instance reflect.Value, schema *Schema, callerAnns *an
 			if instance.Kind() == reflect.Struct && val.IsZero() && !schemaInfo.isRequired[prop] {
 				continue
 			}
-			if err := st.validate(val, subschema, nil); err != nil {
+			if err := st.validateChild(val, subschema); err != nil {
 				return err
 			}
 			evalProps[prop] = true
@@ -479,7 +497,7 @@ func (st *state) validate(instance reflect.Value, schema *Schema, callerAnns *an
 				// Check every matching pattern.
 				for re, schema := range schemaInfo.patternProperties {
 					if re.MatchString(prop) {
-						if err := st.validate(val, schema, nil); err != nil {
+						if err := st.validateChild(val, schema); err != nil {
 							return err
 						}
 						evalProps[prop] = true
@@ -512,7 +530,7 @@ func (st *state) validate(instance reflect.Value, schema *Schema, callerAnns *an
 				// Apply to all properties not handled above.
 				for prop, val := range properties(instance) {
 					if !evalProps[prop] {
-						if err := st.validate(val, schema.AdditionalProperties, nil); err != nil {
+						if err := st.validateChild(val, schema.AdditionalProperties); err != nil {
 							return err
 						}
 						evalProps[prop] = true
@@ -525,7 +543,7 @@ func (st *state) validate(instance reflect.Value, schema *Schema, callerAnns *an
 			// Note: properties unnecessarily fetches each value. We could define a propertyNames function
 			// if performance ever matters.
 			for prop := range properties(instance) {
-				if err := st.validate(reflect.ValueOf(prop), schema.PropertyNames, nil); err != nil {
+				if err := st.validateChild(reflect.ValueOf(prop), schema.PropertyNames); err != nil {
 					return err
 				}
 			}
@@ -621,7 +639,7 @@ func (st *state) validate(instance reflect.Value, schema *Schema, callerAnns *an
 			// in addition to sibling keywords.
 			for prop, val := range properties(instance) {
 				if !anns.evaluatedProperties[prop] {
-					if err := st.validate(val, schema.UnevaluatedProperties, nil); err != nil {
+					if err := st.validateChild(val, schema.UnevaluatedProperties); err != nil {
 						return err
 					}
 				}
@@ -638,6 +656,15 @@ func (st *state) validate(instance reflect.Value, schema *Schema, callerAnns *an
 		callerAnns.merge(&anns)
 	}
 	return nil
+}
+
+// validateChild validates a child of the current instance, meaning an array
+// item, a property value or a property name, against schema.
+func (st *state) validateChild(instance reflect.Value, schema *Schema) error {
+	start := st.instanceStart
+	st.instanceStart = len(st.stack)
+	defer func() { st.instanceStart = start }()
+	return st.validate(instance, schema, nil)
 }
 
 // resolveDynamicRef returns the schema referred to by the argument schema's
