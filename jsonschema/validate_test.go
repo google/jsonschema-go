@@ -13,6 +13,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
@@ -117,6 +118,168 @@ func TestValidateErrors(t *testing.T) {
 	want := "prefixItems/0"
 	if err == nil || !strings.Contains(err.Error(), want) {
 		t.Errorf("error:\n%s\ndoes not contain %q", err, want)
+	}
+}
+
+func TestValidateRefCycle(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		schema  string
+		data    string
+		wantErr string // empty if data is valid
+	}{
+		// These used to overflow the stack.
+		{"$ref", `{"$ref": "#"}`, `42`, "reference cycle"},
+		{
+			"$ref through $defs",
+			`{"$ref": "#/$defs/a", "$defs": {"a": {"$ref": "#/$defs/b"}, "b": {"$ref": "#/$defs/a"}}}`,
+			`42`, "reference cycle",
+		},
+		{"lexical $dynamicRef", `{"$dynamicRef": "#"}`, `42`, "reference cycle"},
+		{"dynamic $dynamicRef", `{"$dynamicAnchor": "a", "$dynamicRef": "#a"}`, `42`, "reference cycle"},
+		{"allOf", `{"allOf": [{"$ref": "#"}]}`, `42`, "reference cycle"},
+		{"anyOf", `{"anyOf": [{"$ref": "#"}]}`, `42`, "reference cycle"},
+		{"oneOf", `{"oneOf": [{"$ref": "#"}]}`, `42`, "reference cycle"},
+		{"then", `{"if": {}, "then": {"$ref": "#"}}`, `42`, "reference cycle"},
+		{
+			// The cycle must be found after a child was validated.
+			"dependentSchemas after properties",
+			`{"properties": {"a": {}}, "dependentSchemas": {"a": {"$ref": "#"}}}`,
+			`{"a": 1}`, "reference cycle",
+		},
+		{
+			"draft-07 dependencies",
+			`{"$schema": "http://json-schema.org/draft-07/schema#", "dependencies": {"a": {"$ref": "#"}}}`,
+			`{"a": 1}`, "reference cycle",
+		},
+		{"in a child instance", `{"items": {"$ref": "#/$defs/a"}, "$defs": {"a": {"$ref": "#/$defs/a"}}}`, `[1]`, "reference cycle"},
+		// A cycle is an error even where a failing subschema would not be.
+		{"not", `{"not": {"$ref": "#"}}`, `42`, "reference cycle"},
+		{"anyOf with another branch", `{"anyOf": [{"$ref": "#"}, {}]}`, `42`, "reference cycle"},
+		{"if", `{"if": {"$ref": "#"}, "then": false}`, `42`, "reference cycle"},
+		{
+			"contains with minContains 0",
+			`{"contains": {"$ref": "#/$defs/a"}, "minContains": 0, "$defs": {"a": {"$ref": "#/$defs/a"}}}`,
+			`[1]`, "reference cycle",
+		},
+		{
+			// Following this cycle would terminate, but it is still a cycle.
+			"cycle that grows the dynamic scope",
+			`{
+				"$id": "https://example.com/a",
+				"$ref": "#/$defs/s",
+				"$defs": {
+					"s": {"if": {"$dynamicRef": "https://example.com/c#y"}, "else": {"$ref": "https://example.com/c"}},
+					"c": {"$id": "https://example.com/c", "$ref": "https://example.com/a#/$defs/s", "$defs": {"y": {"$dynamicAnchor": "y"}}}
+				}
+			}`,
+			`42`, "reference cycle",
+		},
+
+		// Recursion into a child instance is not a cycle.
+		{"properties", `{"properties": {"a": {"$ref": "#"}}}`, `{"a": {"a": 1}}`, ""},
+		{"patternProperties", `{"patternProperties": {"^a$": {"$ref": "#"}}}`, `{"a": {"a": 1}}`, ""},
+		{"additionalProperties", `{"additionalProperties": {"$ref": "#"}}`, `{"a": {"a": 1}}`, ""},
+		{"unevaluatedProperties", `{"unevaluatedProperties": {"$ref": "#"}}`, `{"a": {"a": 1}}`, ""},
+		{"propertyNames", `{"propertyNames": {"$ref": "#"}}`, `{"a": 1}`, ""},
+		{"prefixItems", `{"prefixItems": [{"$ref": "#"}]}`, `[[1]]`, ""},
+		{"items", `{"items": {"$ref": "#"}}`, `[[1]]`, ""},
+		{"contains", `{"type": ["array", "integer"], "contains": {"$ref": "#"}}`, `[[1]]`, ""},
+		{"unevaluatedItems", `{"unevaluatedItems": {"$ref": "#"}}`, `[[1]]`, ""},
+		{
+			"draft-07 items",
+			`{"$schema": "http://json-schema.org/draft-07/schema#", "items": {"$ref": "#"}}`,
+			`[[1]]`, "",
+		},
+		{
+			"draft-07 items array",
+			`{"$schema": "http://json-schema.org/draft-07/schema#", "items": [{"$ref": "#"}]}`,
+			`[[1]]`, "",
+		},
+		{
+			"draft-07 additionalItems",
+			`{"$schema": "http://json-schema.org/draft-07/schema#", "items": [{}], "additionalItems": {"$ref": "#"}}`,
+			`[0, [0, [0]]]`, "",
+		},
+		{
+			// l is applied in place to the inner object as well.
+			"schema of an ancestor applied in place",
+			`{
+				"$ref": "#/$defs/l",
+				"$defs": {
+					"l": {"properties": {"a": {"$ref": "#/$defs/m"}}},
+					"m": {"properties": {"a": {}}, "dependentSchemas": {"a": {"$ref": "#/$defs/l"}}}
+				}
+			}`,
+			`{"a": {"a": {}}}`, "",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var s Schema
+			if err := json.Unmarshal([]byte(tt.schema), &s); err != nil {
+				t.Fatal(err)
+			}
+			var data any
+			if err := json.Unmarshal([]byte(tt.data), &data); err != nil {
+				t.Fatal(err)
+			}
+			rs, err := s.Resolve(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = rs.Validate(data)
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Errorf("Validate: %v", err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Errorf("Validate returned error %v, want one containing %q", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestValidateRefCycleManyPaths(t *testing.T) {
+	// Each def applies kw to every def, so the cycle can be reached by
+	// exponentially many paths. Following them all took minutes.
+	const n = 11
+	for _, kw := range []string{"anyOf", "oneOf"} {
+		t.Run(kw, func(t *testing.T) {
+			s := &Schema{Ref: "#/$defs/d0", Defs: map[string]*Schema{}}
+			for i := range n {
+				var refs []*Schema
+				for j := range n {
+					refs = append(refs, &Schema{Ref: fmt.Sprintf("#/$defs/d%d", j)})
+				}
+				d := &Schema{AnyOf: refs}
+				if kw == "oneOf" {
+					d = &Schema{OneOf: refs}
+				}
+				s.Defs[fmt.Sprintf("d%d", i)] = d
+			}
+			rs, err := s.Resolve(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() { done <- rs.Validate(1) }()
+			select {
+			case err := <-done:
+				if want := "reference cycle"; err == nil || !strings.Contains(err.Error(), want) {
+					t.Errorf("Validate returned error %v, want one containing %q", err, want)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("Validate did not return within 10s")
+			}
+		})
+	}
+}
+
+func TestValidateDefaultsRefCycle(t *testing.T) {
+	s := &Schema{Not: &Schema{Ref: "#"}, Default: mustMarshal(0)}
+	_, err := s.Resolve(&ResolveOptions{ValidateDefaults: true})
+	if want := "reference cycle"; err == nil || !strings.Contains(err.Error(), want) {
+		t.Errorf("Resolve returned error %v, want one containing %q", err, want)
 	}
 }
 

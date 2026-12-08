@@ -285,4 +285,8 @@ func TestRefCycle(t *testing.T) {
 	check(rs.root, "a")
 	check(schemas["a"], "b")
 	check(schemas["b"], "a")
+
+	if err := rs.Validate(1); err == nil || !strings.Contains(err.Error(), "reference cycle") {
+		t.Errorf("Validate returned error %v, want a reference cycle", err)
+	}
 }
