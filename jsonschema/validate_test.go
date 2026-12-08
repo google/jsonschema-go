@@ -13,6 +13,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
@@ -138,7 +139,7 @@ func TestValidateRefCycle(t *testing.T) {
 		{"dynamic $dynamicRef", `{"$dynamicAnchor": "a", "$dynamicRef": "#a"}`, `42`, "reference cycle"},
 		{"allOf", `{"allOf": [{"$ref": "#"}]}`, `42`, "reference cycle"},
 		{"anyOf", `{"anyOf": [{"$ref": "#"}]}`, `42`, "reference cycle"},
-		{"oneOf", `{"oneOf": [{"$ref": "#"}]}`, `42`, "oneOf: did not validate"},
+		{"oneOf", `{"oneOf": [{"$ref": "#"}]}`, `42`, "reference cycle"},
 		{"then", `{"if": {}, "then": {"$ref": "#"}}`, `42`, "reference cycle"},
 		{
 			// The cycle must be found after a child was validated.
@@ -151,9 +152,16 @@ func TestValidateRefCycle(t *testing.T) {
 			`{"$schema": "http://json-schema.org/draft-07/schema#", "dependencies": {"a": {"$ref": "#"}}}`,
 			`{"a": 1}`, "reference cycle",
 		},
-		// A cycle fails like any other subschema.
-		{"not", `{"not": {"$ref": "#"}}`, `42`, ""},
-		{"anyOf with another branch", `{"anyOf": [{"$ref": "#"}, {}]}`, `42`, ""},
+		{"in a child instance", `{"items": {"$ref": "#/$defs/a"}, "$defs": {"a": {"$ref": "#/$defs/a"}}}`, `[1]`, "reference cycle"},
+		// A cycle is an error even where a failing subschema would not be.
+		{"not", `{"not": {"$ref": "#"}}`, `42`, "reference cycle"},
+		{"anyOf with another branch", `{"anyOf": [{"$ref": "#"}, {}]}`, `42`, "reference cycle"},
+		{"if", `{"if": {"$ref": "#"}, "then": false}`, `42`, "reference cycle"},
+		{
+			"contains with minContains 0",
+			`{"contains": {"$ref": "#/$defs/a"}, "minContains": 0, "$defs": {"a": {"$ref": "#/$defs/a"}}}`,
+			`[1]`, "reference cycle",
+		},
 		{
 			// Following this cycle would terminate, but it is still a cycle.
 			"cycle that grows the dynamic scope",
@@ -231,8 +239,44 @@ func TestValidateRefCycle(t *testing.T) {
 	}
 }
 
+func TestValidateRefCycleManyPaths(t *testing.T) {
+	// Each def applies kw to every def, so the cycle can be reached by
+	// exponentially many paths. Following them all took minutes.
+	const n = 11
+	for _, kw := range []string{"anyOf", "oneOf"} {
+		t.Run(kw, func(t *testing.T) {
+			s := &Schema{Ref: "#/$defs/d0", Defs: map[string]*Schema{}}
+			for i := range n {
+				var refs []*Schema
+				for j := range n {
+					refs = append(refs, &Schema{Ref: fmt.Sprintf("#/$defs/d%d", j)})
+				}
+				d := &Schema{AnyOf: refs}
+				if kw == "oneOf" {
+					d = &Schema{OneOf: refs}
+				}
+				s.Defs[fmt.Sprintf("d%d", i)] = d
+			}
+			rs, err := s.Resolve(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() { done <- rs.Validate(1) }()
+			select {
+			case err := <-done:
+				if want := "reference cycle"; err == nil || !strings.Contains(err.Error(), want) {
+					t.Errorf("Validate returned error %v, want one containing %q", err, want)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("Validate did not return within 10s")
+			}
+		})
+	}
+}
+
 func TestValidateDefaultsRefCycle(t *testing.T) {
-	s := &Schema{Ref: "#", Default: mustMarshal(0)}
+	s := &Schema{Not: &Schema{Ref: "#"}, Default: mustMarshal(0)}
 	_, err := s.Resolve(&ResolveOptions{ValidateDefaults: true})
 	if want := "reference cycle"; err == nil || !strings.Contains(err.Error(), want) {
 		t.Errorf("Resolve returned error %v, want one containing %q", err, want)

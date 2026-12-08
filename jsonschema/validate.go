@@ -34,13 +34,18 @@ func isValidSchemaVersion(version string) bool {
 // Validate validates the instance, which must be a JSON value, against the schema.
 // It returns nil if validation is successful or an error if it is not.
 // If the schema type is "object", instance should be a map[string]any.
-// A reference cycle on the same instance, as in {"$ref": "#"}, counts as a failure.
+// A reference cycle on the same instance, as in {"$ref": "#"}, makes Validate
+// return an error, even inside "not" or "anyOf".
 func (rs *Resolved) Validate(instance any) error {
 	if s := rs.root.Schema; !isValidSchemaVersion(s) {
 		return fmt.Errorf("cannot validate version %s, supported versions: draft-07 and draft 2020-12", s)
 	}
 	st := &state{rs: rs}
-	return st.validate(reflect.ValueOf(instance), st.rs.root, nil)
+	err := st.validate(reflect.ValueOf(instance), st.rs.root, nil)
+	if st.cycle != nil {
+		return st.cycle
+	}
+	return err
 }
 
 // validateDefaults walks the schema tree. If it finds a default, it validates it
@@ -64,7 +69,11 @@ func (rs *Resolved) validateDefaults() error {
 			if err := json.Unmarshal(s.Default, &d); err != nil {
 				return fmt.Errorf("unmarshaling default value of schema %s: %w", rs.schemaString(s), err)
 			}
-			if err := st.validate(reflect.ValueOf(d), s, nil); err != nil {
+			err := st.validate(reflect.ValueOf(d), s, nil)
+			if st.cycle != nil {
+				return st.cycle
+			}
+			if err != nil {
 				return err
 			}
 		}
@@ -81,15 +90,22 @@ type state struct {
 	stack []*Schema
 	// stack[instanceStart:] holds the schemas being applied to the current instance.
 	instanceStart int
+	// cycle is the first reference cycle found. Validation stops there.
+	cycle error
 }
 
 // validate validates the reflected value of the instance.
 func (st *state) validate(instance reflect.Value, schema *Schema, callerAnns *annotations) (err error) {
+	if st.cycle != nil {
+		return st.cycle
+	}
 	defer wrapf(&err, "validating %s", st.rs.schemaString(schema))
 
-	// Following a reference cycle can recurse until the stack overflows.
+	// Following a reference cycle can recurse until the stack overflows, and
+	// anyOf or oneOf can reach it again by every other path.
 	if slices.Contains(st.stack[st.instanceStart:], schema) {
-		return errors.New("reference cycle: schema is already being applied to this instance")
+		st.cycle = fmt.Errorf("reference cycle: %s is already being applied to this instance", st.rs.schemaString(schema))
+		return st.cycle
 	}
 
 	// Maintain a stack for dynamic schema resolution.
