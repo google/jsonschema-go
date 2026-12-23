@@ -89,15 +89,12 @@ type resolvedInfo struct {
 	// The anchor to look up on the stack when the dynamic ref acts dynamically.
 	dynamicRefAnchor string
 
-	// The following fields are independent of arguments to Schema.Resolved,
-	// so they could live on the Schema. We put them here for simplicity.
+	// Compiled regexps depend on ResolveOptions.RegexpCompiler.
+	pattern           func(string) (bool, error)
+	patternProperties []patternProperty
 
 	// The set of required properties.
 	isRequired map[string]bool
-
-	// Compiled regexps.
-	pattern           Regexp
-	patternProperties map[Regexp]*Schema
 
 	// Map from anchors to subschemas.
 	anchors map[string]anchorInfo
@@ -119,18 +116,36 @@ func (r *Resolved) schemaString(s *Schema) string {
 	return "<anonymous schema>"
 }
 
-// A Regexp is a compiled regular expression.
-// It is used by the validator to match strings against patterns.
-type Regexp interface {
-	MatchString(s string) bool
+// Keep each pattern's schema even if the compiler reuses a matcher.
+type patternProperty struct {
+	match  func(string) (bool, error)
+	schema *Schema
 }
 
-// A RegexpCompiler compiles a regular expression pattern string into a [Regexp].
-// The default compiler uses Go's [regexp] package. Provide a custom compiler
-// for Perl-compatible features like lookahead; see the [regexp2 package].
+// A RegexpCompiler compiles a regular expression into a function that reports
+// whether a string matches it. On success the function must be non-nil and
+// safe for concurrent use by multiple goroutines. A match error stops
+// validation, including inside keywords such as "not" and "anyOf".
 //
-// [regexp2 package]: https://github.com/dlclark/regexp2
-type RegexpCompiler func(pattern string) (Regexp, error)
+// Unlike Go's [regexp] package, backtracking engines may take more than
+// linear time. Configure a match timeout for untrusted schemas or inputs.
+type RegexpCompiler func(pattern string) (func(string) (bool, error), error)
+
+func defaultRegexpCompiler(pattern string) (func(string) (bool, error), error) {
+	re, err := regexp.Compile(pattern)
+	if err != nil {
+		return nil, err
+	}
+	return func(s string) (bool, error) { return re.MatchString(s), nil }, nil
+}
+
+func (c RegexpCompiler) compile(pattern string) (func(string) (bool, error), error) {
+	match, err := c(pattern)
+	if err == nil && match == nil {
+		return nil, errors.New("RegexpCompiler returned a nil matcher")
+	}
+	return match, err
+}
 
 // A Loader reads and unmarshals the schema at uri, if any.
 type Loader func(uri *url.URL) (*Schema, error)
@@ -200,9 +215,7 @@ func (root *Schema) Resolve(opts *ResolveOptions) (*Resolved, error) {
 	}
 
 	if r.opts.RegexpCompiler == nil {
-		r.opts.RegexpCompiler = func(pattern string) (Regexp, error) {
-			return regexp.Compile(pattern)
-		}
+		r.opts.RegexpCompiler = defaultRegexpCompiler
 	}
 
 	resolved, err := r.resolve(root, base)
@@ -253,7 +266,7 @@ func (r *resolver) resolve(s *Schema, baseURI *url.URL) (*Resolved, error) {
 	return rs, nil
 }
 
-func (root *Schema) check(infos map[*Schema]*resolvedInfo, compile RegexpCompiler) error {
+func (root *Schema) check(infos map[*Schema]*resolvedInfo, compiler RegexpCompiler) error {
 	// Check for structural validity. Do this first and fail fast:
 	// bad structure will cause other code to panic.
 	if err := root.checkStructure(infos); err != nil {
@@ -264,7 +277,7 @@ func (root *Schema) check(infos map[*Schema]*resolvedInfo, compile RegexpCompile
 	report := func(err error) { errs = append(errs, err) }
 
 	for ss := range root.all() {
-		ss.checkLocal(report, infos, compile)
+		ss.checkLocal(report, infos, compiler)
 	}
 	return errors.Join(errs...)
 }
@@ -336,7 +349,7 @@ func (root *Schema) checkStructure(infos map[*Schema]*resolvedInfo) error {
 // Since checking a regexp involves compiling it, checkLocal saves those compiled regexps
 // in the schema for later use.
 // It appends the errors it finds to errs.
-func (s *Schema) checkLocal(report func(error), infos map[*Schema]*resolvedInfo, compile RegexpCompiler) {
+func (s *Schema) checkLocal(report func(error), infos map[*Schema]*resolvedInfo, compiler RegexpCompiler) {
 	addf := func(format string, args ...any) {
 		msg := fmt.Sprintf(format, args...)
 		report(fmt.Errorf("jsonschema.Schema: %s: %s", s, msg))
@@ -366,22 +379,22 @@ func (s *Schema) checkLocal(report func(error), infos map[*Schema]*resolvedInfo,
 
 	// Check and compile regexps.
 	if s.Pattern != "" {
-		re, err := compile(s.Pattern)
+		match, err := compiler.compile(s.Pattern)
 		if err != nil {
 			addf("pattern: %v", err)
 		} else {
-			info.pattern = re
+			info.pattern = match
 		}
 	}
 	if len(s.PatternProperties) > 0 {
-		info.patternProperties = map[Regexp]*Schema{}
+		info.patternProperties = make([]patternProperty, 0, len(s.PatternProperties))
 		for reString, subschema := range s.PatternProperties {
-			re, err := compile(reString)
+			match, err := compiler.compile(reString)
 			if err != nil {
 				addf("patternProperties[%q]: %v", reString, err)
 				continue
 			}
-			info.patternProperties[re] = subschema
+			info.patternProperties = append(info.patternProperties, patternProperty{match, subschema})
 		}
 	}
 

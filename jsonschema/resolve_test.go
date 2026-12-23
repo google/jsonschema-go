@@ -5,6 +5,7 @@
 package jsonschema
 
 import (
+	"encoding/json"
 	"errors"
 	"maps"
 	"net/url"
@@ -13,10 +14,6 @@ import (
 	"strings"
 	"testing"
 )
-
-var defaultRegexpCompiler RegexpCompiler = func(pattern string) (Regexp, error) {
-	return regexp.Compile(pattern)
-}
 
 func TestSchemaStructure(t *testing.T) {
 	check := func(s *Schema, want string) {
@@ -257,70 +254,132 @@ func TestResolveURIs(t *testing.T) {
 	}
 }
 
-var _ Regexp = alwaysMatch{}
-
-type alwaysMatch struct{}
-
-func (alwaysMatch) MatchString(string) bool { return true }
-
 func TestCustomRegexpCompiler(t *testing.T) {
-	always := func(string) (Regexp, error) {
-		return alwaysMatch{}, nil
+	alwaysMatch := func(string) (bool, error) { return true, nil }
+	always := func(string) (func(string) (bool, error), error) {
+		return alwaysMatch, nil
 	}
 
-	t.Run("pattern uses custom compiler", func(t *testing.T) {
-		// "pattern" should fail with standard regexp (value doesn't match),
-		// but pass with alwaysMatch.
-		s := &Schema{
-			Type:    "string",
-			Pattern: "^foo$",
-		}
+	t.Run("pattern", func(t *testing.T) {
+		s := &Schema{Pattern: "^foo$"}
 		rs, err := s.Resolve(&ResolveOptions{RegexpCompiler: always})
 		if err != nil {
 			t.Fatal(err)
 		}
-		// "bar" does not match ^foo$ but alwaysMatch accepts everything.
 		if err := rs.Validate("bar"); err != nil {
-			t.Errorf("expected validation to pass with custom compiler, got: %v", err)
+			t.Fatal(err)
 		}
 	})
 
-	t.Run("patternProperties uses custom compiler", func(t *testing.T) {
-		// With standard regexp "^x" matches "x1", but alwaysMatch matches every key.
-		s := &Schema{
-			Type: "object",
-			PatternProperties: map[string]*Schema{
-				"^x": {Type: "integer"},
+	t.Run("remote ref", func(t *testing.T) {
+		s := &Schema{Ref: "https://example.com/remote"}
+		rs, err := s.Resolve(&ResolveOptions{
+			RegexpCompiler: always,
+			Loader: func(uri *url.URL) (*Schema, error) {
+				if uri.String() != s.Ref {
+					t.Fatalf("unexpected URI: %s", uri)
+				}
+				return &Schema{Pattern: "^foo$"}, nil
 			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := rs.Validate("bar"); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("shared matcher", func(t *testing.T) {
+		// Both patterns compile to the same function. Both constraints must apply.
+		s := &Schema{
+			PatternProperties: map[string]*Schema{
+				"^x": {MinLength: Ptr(2)},
+				"^y": {MaxLength: Ptr(3)},
+			},
+			AdditionalProperties: &Schema{Not: &Schema{}},
 		}
 		rs, err := s.Resolve(&ResolveOptions{RegexpCompiler: always})
 		if err != nil {
 			t.Fatal(err)
 		}
-		// "other" key would not match "^x" normally, but alwaysMatch makes it match.
-		// Since alwaysMatch matches, the value must satisfy {type: integer}.
-		err = rs.Validate(map[string]any{"other": "not-an-int"})
-		if err == nil {
-			t.Error("expected validation error because alwaysMatch matched patternProperties")
+		for _, v := range []string{"a", "abcd"} {
+			if err := rs.Validate(map[string]any{"other": v}); err == nil {
+				t.Errorf("unexpectedly accepted %q", v)
+			}
+		}
+		if err := rs.Validate(map[string]any{"other": "ab"}); err != nil {
+			t.Fatal(err)
 		}
 	})
 
-	t.Run("compiler error is propagated", func(t *testing.T) {
-		failing := func(pattern string) (Regexp, error) {
-			return nil, errors.New("custom compile error")
-		}
-		s := &Schema{
-			Type:    "string",
-			Pattern: "anything",
-		}
-		_, err := s.Resolve(&ResolveOptions{RegexpCompiler: failing})
-		if err == nil {
-			t.Fatal("expected error from failing compiler")
-		}
-		if !strings.Contains(err.Error(), "custom compile error") {
-			t.Errorf("expected custom error message, got: %v", err)
-		}
-	})
+	for keyword, s := range map[string]*Schema{
+		"pattern":           {Pattern: "x"},
+		"patternProperties": {PatternProperties: map[string]*Schema{"x": {}}},
+	} {
+		t.Run(keyword+"/compile error", func(t *testing.T) {
+			for _, compileErr := range []error{errors.New("custom compile error"), nil} {
+				compile := func(string) (func(string) (bool, error), error) {
+					return nil, compileErr
+				}
+				want := "nil matcher"
+				if compileErr != nil {
+					want = compileErr.Error()
+				}
+				_, err := s.Resolve(&ResolveOptions{RegexpCompiler: compile})
+				if err == nil || !strings.Contains(err.Error(), keyword) || !strings.Contains(err.Error(), want) {
+					t.Errorf("Resolve returned %v, want error containing %q and %q", err, keyword, want)
+				}
+			}
+		})
+	}
+
+	pattern := &Schema{Pattern: "x"}
+	props := &Schema{PatternProperties: map[string]*Schema{"x": {}}}
+	for _, tt := range []struct {
+		name   string
+		schema *Schema
+		value  any
+	}{
+		{"pattern", &Schema{Pattern: "x"}, "x"},
+		{"not", &Schema{Not: pattern}, "x"},
+		{"if", &Schema{If: pattern, Else: &Schema{Pattern: "y"}}, "x"},
+		{"oneOf", &Schema{OneOf: []*Schema{pattern, {}}}, "x"},
+		{"anyOf", &Schema{AnyOf: []*Schema{pattern, {}, {Pattern: "y"}}}, "x"},
+		{"contains", &Schema{Contains: pattern}, []any{"x", "y"}},
+		{"patternProperties", props, map[string]any{"x": 1}},
+		// An error under "not" must stop the outer matcher from running.
+		{"nested", &Schema{Not: props, PatternProperties: map[string]*Schema{"y": {}}}, map[string]any{"x": 1}},
+	} {
+		t.Run(tt.name+"/match error", func(t *testing.T) {
+			matchErr := errors.New("match timeout")
+			calls := 0
+			opts := &ResolveOptions{RegexpCompiler: func(string) (func(string) (bool, error), error) {
+				return func(string) (bool, error) {
+					calls++
+					return false, matchErr
+				}, nil
+			}}
+			rs, err := tt.schema.Resolve(opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := rs.Validate(tt.value); !errors.Is(err, matchErr) || calls != 1 {
+				t.Errorf("Validate returned %v after %d calls, want match error after one call", err, calls)
+			}
+
+			calls = 0
+			opts.ValidateDefaults = true
+			s := *tt.schema
+			s.Default, err = json.Marshal(tt.value)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.Resolve(opts); !errors.Is(err, matchErr) || calls != 1 {
+				t.Errorf("Resolve returned %v after %d calls, want match error after one call", err, calls)
+			}
+		})
+	}
 }
 
 func TestRefCycle(t *testing.T) {
