@@ -313,6 +313,50 @@ func TestCustomRegexpCompiler(t *testing.T) {
 		}
 	})
 
+	t.Run("distinct matchers", func(t *testing.T) {
+		s := &Schema{
+			PatternProperties: map[string]*Schema{
+				"^y": {Type: "number"},
+				"^x": {Type: "string"},
+			},
+			AdditionalProperties: &Schema{Not: &Schema{}},
+		}
+		var compiled, matched []string
+		compile := func(p string) (func(string) (bool, error), error) {
+			compiled = append(compiled, p)
+			match, err := defaultRegexpCompiler(p)
+			if err != nil {
+				return nil, err
+			}
+			return func(value string) (bool, error) {
+				matched = append(matched, p)
+				return match(value)
+			}, nil
+		}
+		rs, err := s.Resolve(&ResolveOptions{RegexpCompiler: compile})
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := []string{"^x", "^y"}
+		if !slices.Equal(compiled, want) {
+			t.Errorf("compiled %v, want %v", compiled, want)
+		}
+		for key, value := range map[string]any{"x1": "text", "y1": 1} {
+			matched = nil
+			if err := rs.Validate(map[string]any{key: value}); err != nil {
+				t.Error(err)
+			}
+			if !slices.Equal(matched, want) {
+				t.Errorf("checked %v for %q, want %v", matched, key, want)
+			}
+		}
+		for key, value := range map[string]any{"x1": 1, "y1": "text", "other": 1} {
+			if err := rs.Validate(map[string]any{key: value}); err == nil {
+				t.Errorf("unexpectedly accepted %q: %v", key, value)
+			}
+		}
+	})
+
 	for keyword, s := range map[string]*Schema{
 		"pattern":           {Pattern: "x"},
 		"patternProperties": {PatternProperties: map[string]*Schema{"x": {}}},
@@ -334,22 +378,23 @@ func TestCustomRegexpCompiler(t *testing.T) {
 		})
 	}
 
-	pattern := &Schema{Pattern: "x"}
-	props := &Schema{PatternProperties: map[string]*Schema{"x": {}}}
+	pattern := &Schema{Pattern: "^test$"}
+	props := &Schema{PatternProperties: map[string]*Schema{"^test$": {}}}
 	for _, tt := range []struct {
-		name   string
-		schema *Schema
-		value  any
+		name    string
+		schema  *Schema
+		value   any
+		keyword string
 	}{
-		{"pattern", &Schema{Pattern: "x"}, "x"},
-		{"not", &Schema{Not: pattern}, "x"},
-		{"if", &Schema{If: pattern, Else: &Schema{Pattern: "y"}}, "x"},
-		{"oneOf", &Schema{OneOf: []*Schema{pattern, {}}}, "x"},
-		{"anyOf", &Schema{AnyOf: []*Schema{pattern, {}, {Pattern: "y"}}}, "x"},
-		{"contains", &Schema{Contains: pattern}, []any{"x", "y"}},
-		{"patternProperties", props, map[string]any{"x": 1}},
+		{"pattern", pattern, "x", "pattern"},
+		{"not", &Schema{Not: pattern}, "x", "pattern"},
+		{"if", &Schema{If: pattern, Else: &Schema{Pattern: "y"}}, "x", "pattern"},
+		{"oneOf", &Schema{OneOf: []*Schema{pattern, {}}}, "x", "pattern"},
+		{"anyOf", &Schema{AnyOf: []*Schema{pattern, {}, {Pattern: "y"}}}, "x", "pattern"},
+		{"contains", &Schema{Contains: pattern}, []any{"x", "y"}, "pattern"},
+		{"patternProperties", props, map[string]any{"x": 1}, "patternProperties"},
 		// An error under "not" must stop the outer matcher from running.
-		{"nested", &Schema{Not: props, PatternProperties: map[string]*Schema{"y": {}}}, map[string]any{"x": 1}},
+		{"nested", &Schema{Not: props, PatternProperties: map[string]*Schema{"y": {}}}, map[string]any{"x": 1}, "patternProperties"},
 	} {
 		t.Run(tt.name+"/match error", func(t *testing.T) {
 			matchErr := errors.New("match timeout")
@@ -364,9 +409,16 @@ func TestCustomRegexpCompiler(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := rs.Validate(tt.value); !errors.Is(err, matchErr) || calls != 1 {
-				t.Errorf("Validate returned %v after %d calls, want match error after one call", err, calls)
+			checkError := func(err error) {
+				t.Helper()
+				if !errors.Is(err, matchErr) || calls != 1 {
+					t.Fatalf("got %v after %d calls, want match error after one call", err, calls)
+				}
+				if !strings.Contains(err.Error(), tt.keyword+":") || !strings.Contains(err.Error(), "^test$") {
+					t.Errorf("error %q lacks keyword %q or pattern", err, tt.keyword)
+				}
 			}
+			checkError(rs.Validate(tt.value))
 
 			calls = 0
 			opts.ValidateDefaults = true
@@ -375,8 +427,37 @@ func TestCustomRegexpCompiler(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := s.Resolve(opts); !errors.Is(err, matchErr) || calls != 1 {
-				t.Errorf("Resolve returned %v after %d calls, want match error after one call", err, calls)
+			_, err = s.Resolve(opts)
+			checkError(err)
+		})
+	}
+}
+
+func TestConcurrentRegexpValidation(t *testing.T) {
+	matchErr := errors.New("match timeout")
+	match := func(s string) (bool, error) {
+		if s == "boom" {
+			return false, matchErr
+		}
+		return true, nil
+	}
+	s := &Schema{Pattern: ".*"}
+	rs, err := s.Resolve(&ResolveOptions{
+		RegexpCompiler: func(string) (func(string) (bool, error), error) { return match, nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, input := range []string{"ok", "boom", "ok", "boom"} {
+		t.Run(input, func(t *testing.T) {
+			t.Parallel()
+			err := rs.Validate(input)
+			if input == "boom" {
+				if !errors.Is(err, matchErr) || strings.Contains(err.Error(), input) {
+					t.Errorf("got %v, want match error without input", err)
+				}
+			} else if err != nil {
+				t.Error(err)
 			}
 		})
 	}

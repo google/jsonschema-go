@@ -10,9 +10,11 @@ package jsonschema
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"net/url"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -118,17 +120,34 @@ func (r *Resolved) schemaString(s *Schema) string {
 
 // Keep each pattern's schema even if the compiler reuses a matcher.
 type patternProperty struct {
-	match  func(string) (bool, error)
-	schema *Schema
+	pattern string
+	match   func(string) (bool, error)
+	schema  *Schema
 }
 
 // A RegexpCompiler compiles a regular expression into a function that reports
-// whether a string matches it. On success the function must be non-nil and
-// safe for concurrent use by multiple goroutines. A match error stops
-// validation, including inside keywords such as "not" and "anyOf".
+// whether a string matches it. [Schema.Resolve] compiles patterns in the root
+// schema and in remote schemas loaded by [Loader]. The returned function must
+// be non-nil on success and safe for concurrent use because [Resolved.Validate]
+// reuses it across calls. A match error stops validation, even inside "not"
+// or "anyOf".
 //
-// Unlike Go's [regexp] package, backtracking engines may take more than
-// linear time. Configure a match timeout for untrusted schemas or inputs.
+// For example, to support ECMA-262 features such as lookahead, use [regexp2]
+// in ECMAScript mode. Backtracking engines do not guarantee linear-time
+// matching, so configure a timeout for untrusted schemas or inputs.
+//
+//	opts := &ResolveOptions{
+//		RegexpCompiler: func(p string) (func(string) (bool, error), error) {
+//			re, err := regexp2.Compile(p, regexp2.ECMAScript)
+//			if err != nil {
+//				return nil, err
+//			}
+//			re.MatchTimeout = time.Second
+//			return re.MatchString, nil
+//		},
+//	}
+//
+// [regexp2]: https://pkg.go.dev/github.com/dlclark/regexp2
 type RegexpCompiler func(pattern string) (func(string) (bool, error), error)
 
 func defaultRegexpCompiler(pattern string) (func(string) (bool, error), error) {
@@ -172,7 +191,7 @@ type ResolveOptions struct {
 	ValidateDefaults bool
 	// RegexpCompiler compiles regular expression patterns used in "pattern" and
 	// "patternProperties" keywords. If nil, Go's [regexp.Compile] is used.
-	// Provide a custom compiler for Perl-compatible features like lookahead.
+	// Provide a custom compiler for ECMA-262 features such as lookahead.
 	RegexpCompiler RegexpCompiler
 }
 
@@ -346,9 +365,8 @@ func (root *Schema) checkStructure(infos map[*Schema]*resolvedInfo) error {
 }
 
 // checkLocal checks s for validity, independently of other schemas it may refer to.
-// Since checking a regexp involves compiling it, checkLocal saves those compiled regexps
-// in the schema for later use.
-// It appends the errors it finds to errs.
+// It stores compiled regular expressions in the schema's resolvedInfo
+// and reports errors through report.
 func (s *Schema) checkLocal(report func(error), infos map[*Schema]*resolvedInfo, compiler RegexpCompiler) {
 	addf := func(format string, args ...any) {
 		msg := fmt.Sprintf(format, args...)
@@ -388,13 +406,17 @@ func (s *Schema) checkLocal(report func(error), infos map[*Schema]*resolvedInfo,
 	}
 	if len(s.PatternProperties) > 0 {
 		info.patternProperties = make([]patternProperty, 0, len(s.PatternProperties))
-		for reString, subschema := range s.PatternProperties {
+		for _, reString := range slices.Sorted(maps.Keys(s.PatternProperties)) {
 			match, err := compiler.compile(reString)
 			if err != nil {
 				addf("patternProperties[%q]: %v", reString, err)
 				continue
 			}
-			info.patternProperties = append(info.patternProperties, patternProperty{match, subschema})
+			info.patternProperties = append(info.patternProperties, patternProperty{
+				pattern: reString,
+				match:   match,
+				schema:  s.PatternProperties[reString],
+			})
 		}
 	}
 

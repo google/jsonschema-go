@@ -97,15 +97,17 @@ type state struct {
 
 // A failed match and a matcher error have different validation semantics.
 // Preserve the first fatal error even if a surrounding keyword ignores it.
-func (st *state) match(matcher func(string) (bool, error), s string) (bool, error) {
+func (st *state) match(schema *Schema, keyword, pattern string, matcher func(string) (bool, error), s string) (bool, error) {
 	if st.fatalErr != nil {
 		return false, st.fatalErr
 	}
 	matched, err := matcher(s)
 	if err != nil {
-		st.fatalErr = err
+		st.fatalErr = fmt.Errorf("validating %s: %s: matching regexp %q: %w",
+			st.rs.schemaString(schema), keyword, pattern, err)
+		return false, st.fatalErr
 	}
-	return matched, err
+	return matched, nil
 }
 
 // validate validates the reflected value of the instance.
@@ -238,7 +240,7 @@ func (st *state) validate(instance reflect.Value, schema *Schema, callerAnns *an
 		}
 
 		if schema.Pattern != "" {
-			matched, err := st.match(schemaInfo.pattern, str)
+			matched, err := st.match(schema, "pattern", schema.Pattern, schemaInfo.pattern, str)
 			if err != nil {
 				return err
 			}
@@ -522,7 +524,7 @@ func (st *state) validate(instance reflect.Value, schema *Schema, callerAnns *an
 			for prop, val := range properties(instance) {
 				// Check every matching pattern.
 				for _, pp := range schemaInfo.patternProperties {
-					matched, err := st.match(pp.match, prop)
+					matched, err := st.match(schema, "patternProperties", pp.pattern, pp.match, prop)
 					if err != nil {
 						return err
 					}
