@@ -13,6 +13,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
@@ -117,6 +118,168 @@ func TestValidateErrors(t *testing.T) {
 	want := "prefixItems/0"
 	if err == nil || !strings.Contains(err.Error(), want) {
 		t.Errorf("error:\n%s\ndoes not contain %q", err, want)
+	}
+}
+
+func TestValidateRefCycle(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		schema  string
+		data    string
+		wantErr string // empty if data is valid
+	}{
+		// These used to overflow the stack.
+		{"$ref", `{"$ref": "#"}`, `42`, "reference cycle"},
+		{
+			"$ref through $defs",
+			`{"$ref": "#/$defs/a", "$defs": {"a": {"$ref": "#/$defs/b"}, "b": {"$ref": "#/$defs/a"}}}`,
+			`42`, "reference cycle",
+		},
+		{"lexical $dynamicRef", `{"$dynamicRef": "#"}`, `42`, "reference cycle"},
+		{"dynamic $dynamicRef", `{"$dynamicAnchor": "a", "$dynamicRef": "#a"}`, `42`, "reference cycle"},
+		{"allOf", `{"allOf": [{"$ref": "#"}]}`, `42`, "reference cycle"},
+		{"anyOf", `{"anyOf": [{"$ref": "#"}]}`, `42`, "reference cycle"},
+		{"oneOf", `{"oneOf": [{"$ref": "#"}]}`, `42`, "reference cycle"},
+		{"then", `{"if": {}, "then": {"$ref": "#"}}`, `42`, "reference cycle"},
+		{
+			// The cycle must be found after a child was validated.
+			"dependentSchemas after properties",
+			`{"properties": {"a": {}}, "dependentSchemas": {"a": {"$ref": "#"}}}`,
+			`{"a": 1}`, "reference cycle",
+		},
+		{
+			"draft-07 dependencies",
+			`{"$schema": "http://json-schema.org/draft-07/schema#", "dependencies": {"a": {"$ref": "#"}}}`,
+			`{"a": 1}`, "reference cycle",
+		},
+		{"in a child instance", `{"items": {"$ref": "#/$defs/a"}, "$defs": {"a": {"$ref": "#/$defs/a"}}}`, `[1]`, "reference cycle"},
+		// A cycle is an error even where a failing subschema would not be.
+		{"not", `{"not": {"$ref": "#"}}`, `42`, "reference cycle"},
+		{"anyOf with another branch", `{"anyOf": [{"$ref": "#"}, {}]}`, `42`, "reference cycle"},
+		{"if", `{"if": {"$ref": "#"}, "then": false}`, `42`, "reference cycle"},
+		{
+			"contains with minContains 0",
+			`{"contains": {"$ref": "#/$defs/a"}, "minContains": 0, "$defs": {"a": {"$ref": "#/$defs/a"}}}`,
+			`[1]`, "reference cycle",
+		},
+		{
+			// Following this cycle would terminate, but it is still a cycle.
+			"cycle that grows the dynamic scope",
+			`{
+				"$id": "https://example.com/a",
+				"$ref": "#/$defs/s",
+				"$defs": {
+					"s": {"if": {"$dynamicRef": "https://example.com/c#y"}, "else": {"$ref": "https://example.com/c"}},
+					"c": {"$id": "https://example.com/c", "$ref": "https://example.com/a#/$defs/s", "$defs": {"y": {"$dynamicAnchor": "y"}}}
+				}
+			}`,
+			`42`, "reference cycle",
+		},
+
+		// Recursion into a child instance is not a cycle.
+		{"properties", `{"properties": {"a": {"$ref": "#"}}}`, `{"a": {"a": 1}}`, ""},
+		{"patternProperties", `{"patternProperties": {"^a$": {"$ref": "#"}}}`, `{"a": {"a": 1}}`, ""},
+		{"additionalProperties", `{"additionalProperties": {"$ref": "#"}}`, `{"a": {"a": 1}}`, ""},
+		{"unevaluatedProperties", `{"unevaluatedProperties": {"$ref": "#"}}`, `{"a": {"a": 1}}`, ""},
+		{"propertyNames", `{"propertyNames": {"$ref": "#"}}`, `{"a": 1}`, ""},
+		{"prefixItems", `{"prefixItems": [{"$ref": "#"}]}`, `[[1]]`, ""},
+		{"items", `{"items": {"$ref": "#"}}`, `[[1]]`, ""},
+		{"contains", `{"type": ["array", "integer"], "contains": {"$ref": "#"}}`, `[[1]]`, ""},
+		{"unevaluatedItems", `{"unevaluatedItems": {"$ref": "#"}}`, `[[1]]`, ""},
+		{
+			"draft-07 items",
+			`{"$schema": "http://json-schema.org/draft-07/schema#", "items": {"$ref": "#"}}`,
+			`[[1]]`, "",
+		},
+		{
+			"draft-07 items array",
+			`{"$schema": "http://json-schema.org/draft-07/schema#", "items": [{"$ref": "#"}]}`,
+			`[[1]]`, "",
+		},
+		{
+			"draft-07 additionalItems",
+			`{"$schema": "http://json-schema.org/draft-07/schema#", "items": [{}], "additionalItems": {"$ref": "#"}}`,
+			`[0, [0, [0]]]`, "",
+		},
+		{
+			// l is applied in place to the inner object as well.
+			"schema of an ancestor applied in place",
+			`{
+				"$ref": "#/$defs/l",
+				"$defs": {
+					"l": {"properties": {"a": {"$ref": "#/$defs/m"}}},
+					"m": {"properties": {"a": {}}, "dependentSchemas": {"a": {"$ref": "#/$defs/l"}}}
+				}
+			}`,
+			`{"a": {"a": {}}}`, "",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var s Schema
+			if err := json.Unmarshal([]byte(tt.schema), &s); err != nil {
+				t.Fatal(err)
+			}
+			var data any
+			if err := json.Unmarshal([]byte(tt.data), &data); err != nil {
+				t.Fatal(err)
+			}
+			rs, err := s.Resolve(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = rs.Validate(data)
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Errorf("Validate: %v", err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Errorf("Validate returned error %v, want one containing %q", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestValidateRefCycleManyPaths(t *testing.T) {
+	// Each def applies kw to every def, so the cycle can be reached by
+	// exponentially many paths. Following them all took minutes.
+	const n = 11
+	for _, kw := range []string{"anyOf", "oneOf"} {
+		t.Run(kw, func(t *testing.T) {
+			s := &Schema{Ref: "#/$defs/d0", Defs: map[string]*Schema{}}
+			for i := range n {
+				var refs []*Schema
+				for j := range n {
+					refs = append(refs, &Schema{Ref: fmt.Sprintf("#/$defs/d%d", j)})
+				}
+				d := &Schema{AnyOf: refs}
+				if kw == "oneOf" {
+					d = &Schema{OneOf: refs}
+				}
+				s.Defs[fmt.Sprintf("d%d", i)] = d
+			}
+			rs, err := s.Resolve(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() { done <- rs.Validate(1) }()
+			select {
+			case err := <-done:
+				if want := "reference cycle"; err == nil || !strings.Contains(err.Error(), want) {
+					t.Errorf("Validate returned error %v, want one containing %q", err, want)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("Validate did not return within 10s")
+			}
+		})
+	}
+}
+
+func TestValidateDefaultsRefCycle(t *testing.T) {
+	s := &Schema{Not: &Schema{Ref: "#"}, Default: mustMarshal(0)}
+	_, err := s.Resolve(&ResolveOptions{ValidateDefaults: true})
+	if want := "reference cycle"; err == nil || !strings.Contains(err.Error(), want) {
+		t.Errorf("Resolve returned error %v, want one containing %q", err, want)
 	}
 }
 
@@ -259,6 +422,67 @@ func TestApplyNestedDefaults(t *testing.T) {
 			got := reflect.ValueOf(tc.instancep).Elem().Interface()
 			if !reflect.DeepEqual(got, tc.want) {
 				t.Errorf("nested defaults:\n got  %#v\n want %#v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestApplyDefaultsWithRef(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		schema    Schema
+		instancep *map[string]any
+		want      map[string]any
+	}{
+		{
+			name: "RefHasDefault",
+			schema: Schema{
+				Type: "object",
+				Properties: map[string]*Schema{
+					"A": {Ref: "#/definitions/A"},
+				},
+				Definitions: map[string]*Schema{
+					"A": {
+						Type:    "array",
+						Default: mustMarshal([]any{}),
+					},
+				},
+			},
+			instancep: &map[string]any{},
+			want:      map[string]any{"A": []any{}},
+		},
+		{
+			name: "RefDefaultOverriden",
+			schema: Schema{
+				Type: "object",
+				Properties: map[string]*Schema{
+					"A": {
+						Ref:     "#/definitions/A",
+						Default: mustMarshal([]any{1, 2, 3}),
+					},
+				},
+				Definitions: map[string]*Schema{
+					"A": {
+						Type:    "array",
+						Default: mustMarshal([]any{}),
+					},
+				},
+			},
+			instancep: &map[string]any{},
+			want:      map[string]any{"A": []any{float64(1), float64(2), float64(3)}},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			res, err := tt.schema.Resolve(&ResolveOptions{ValidateDefaults: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := res.ApplyDefaults(tt.instancep); err != nil {
+				t.Fatal(err)
+			}
+
+			if diff := cmp.Diff(&tt.want, tt.instancep, cmpopts.IgnoreUnexported(Schema{})); diff != "" {
+				t.Fatalf("Schema mismatch (-want +got):\n%s", diff)
 			}
 		})
 	}
@@ -608,4 +832,235 @@ func loadSchemaFromFile(filename string) (*Schema, error) {
 		return nil, fmt.Errorf("unmarshaling JSON at %s: %w", filename, err)
 	}
 	return &s, nil
+}
+
+func TestValidateJSONNumber(t *testing.T) {
+	t.Run("oneOf regression", func(t *testing.T) {
+		one := 1
+		s := &Schema{OneOf: []*Schema{
+			{Type: "number", MaxLength: &one},
+			{Type: "integer"},
+		}}
+		r, err := s.Resolve(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		dec := json.NewDecoder(strings.NewReader(`42`))
+		dec.UseNumber()
+		var v any
+		if err := dec.Decode(&v); err != nil {
+			t.Fatal(err)
+		}
+		err = r.Validate(v)
+		if err == nil || !strings.Contains(err.Error(), "oneOf: validated against both") {
+			t.Errorf("got %v, want oneOf validation failure", err)
+		}
+
+		var f any
+		if err := json.Unmarshal([]byte(`42`), &f); err != nil {
+			t.Fatal(err)
+		}
+		err = r.Validate(f)
+		if err == nil || !strings.Contains(err.Error(), "oneOf: validated against both") {
+			t.Errorf("got %v, want oneOf validation failure", err)
+		}
+	})
+
+	t.Run("null property regression", func(t *testing.T) {
+		var m map[string]json.Number
+		if err := json.Unmarshal([]byte(`{"a":null}`), &m); err != nil {
+			t.Fatal(err)
+		}
+
+		s := &Schema{Properties: map[string]*Schema{
+			"a": {Types: []string{"string", "null"}},
+		}}
+		r, err := s.Resolve(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := r.Validate(m); err != nil {
+			t.Errorf("typed map: got error %v, want nil", err)
+		}
+
+		var plain map[string]any
+		if err := json.Unmarshal([]byte(`{"a":null}`), &plain); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.Validate(plain); err != nil {
+			t.Errorf("any map: got error %v, want nil", err)
+		}
+	})
+
+	t.Run("large exponent regression", func(t *testing.T) {
+		num := json.Number("1e9999999")
+
+		sStr, _ := (&Schema{Type: "string"}).Resolve(nil)
+		sNum, _ := (&Schema{Type: "number"}).Resolve(nil)
+		sInt, _ := (&Schema{Type: "integer"}).Resolve(nil)
+		sNumOrStr, _ := (&Schema{Types: []string{"number", "string"}}).Resolve(nil)
+
+		if err := sStr.Validate(num); err != nil {
+			t.Errorf("type:string on 1e9999999: got %v, want nil", err)
+		}
+		if err := sNumOrStr.Validate(num); err != nil {
+			t.Errorf("type:[number,string] on 1e9999999: got %v, want nil", err)
+		}
+		if err := sNum.Validate(num); err == nil || strings.Contains(err.Error(), "is not a valid JSON value") {
+			t.Errorf("type:number on 1e9999999: got %v, want standard type mismatch error", err)
+		}
+		if err := sInt.Validate(num); err == nil || strings.Contains(err.Error(), "is not a valid JSON value") {
+			t.Errorf("type:integer on 1e9999999: got %v, want standard type mismatch error", err)
+		}
+	})
+
+	t.Run("invalid numeric syntax", func(t *testing.T) {
+		invalids := []string{
+			"0x10",
+			"1/2",
+			"+5",
+			".5",
+			"1_000",
+			"0123",
+			"0b101",
+		}
+
+		sNum, _ := (&Schema{Type: "number"}).Resolve(nil)
+		sInt, _ := (&Schema{Type: "integer"}).Resolve(nil)
+		sStr, _ := (&Schema{Type: "string"}).Resolve(nil)
+
+		for _, inv := range invalids {
+			val := json.Number(inv)
+			if err := sNum.Validate(val); err == nil {
+				t.Errorf("type:number should reject %q", inv)
+			}
+			if err := sInt.Validate(val); err == nil {
+				t.Errorf("type:integer should reject %q", inv)
+			}
+			if err := sStr.Validate(val); err != nil {
+				t.Errorf("type:string should accept fallback %q, got %v", inv, err)
+			}
+		}
+	})
+
+	t.Run("exact precision", func(t *testing.T) {
+		num := json.Number("1.0000000000000000001")
+
+		sNum, _ := (&Schema{Type: "number"}).Resolve(nil)
+		sInt, _ := (&Schema{Type: "integer"}).Resolve(nil)
+
+		if err := sNum.Validate(num); err != nil {
+			t.Errorf("type:number on %s: got %v, want nil", num, err)
+		}
+		if err := sInt.Validate(num); err == nil {
+			t.Errorf("type:integer on %s: got nil, want type mismatch", num)
+		}
+	})
+
+	t.Run("const and enum equality", func(t *testing.T) {
+		sConstStr, _ := (&Schema{Const: Ptr[any]("42")}).Resolve(nil)
+		sConstNum, _ := (&Schema{Const: Ptr[any](42)}).Resolve(nil)
+		sEnumStr, _ := (&Schema{Enum: []any{"42"}}).Resolve(nil)
+		sEnumNum, _ := (&Schema{Enum: []any{42}}).Resolve(nil)
+
+		num := json.Number("42")
+		// json.Number("42") must not equal string "42"
+		if err := sConstStr.Validate(num); err == nil {
+			t.Errorf("const '42' should not match json.Number('42')")
+		}
+		if err := sEnumStr.Validate(num); err == nil {
+			t.Errorf("enum ['42'] should not match json.Number('42')")
+		}
+
+		// json.Number("42") must equal numeric 42
+		if err := sConstNum.Validate(num); err != nil {
+			t.Errorf("const 42 should match json.Number('42'), got %v", err)
+		}
+		if err := sEnumNum.Validate(num); err != nil {
+			t.Errorf("enum [42] should match json.Number('42'), got %v", err)
+		}
+	})
+
+	t.Run("nested const and enum", func(t *testing.T) {
+		sConst, err := (&Schema{Const: Ptr[any](map[string]any{"a": 1})}).Resolve(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sEnum, err := (&Schema{Enum: []any{[]any{1, 2, 3}}}).Resolve(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sNotEnum, err := (&Schema{Not: &Schema{Enum: []any{[]any{1, 2, 3}}}}).Resolve(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// const with nested json.Number
+		instMap := map[string]any{"a": json.Number("1")}
+		if err := sConst.Validate(instMap); err != nil {
+			t.Errorf("const with nested json.Number: got %v, want nil", err)
+		}
+
+		// enum with nested json.Number
+		instSlice := []any{json.Number("1"), json.Number("2"), json.Number("3")}
+		if err := sEnum.Validate(instSlice); err != nil {
+			t.Errorf("enum with nested json.Number: got %v, want nil", err)
+		}
+
+		sEnumSingle, err := (&Schema{Enum: []any{[]any{1}}}).Resolve(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := sEnumSingle.Validate([]any{json.Number("1")}); err != nil {
+			t.Errorf("enum [[1]] with [json.Number('1')]: got %v, want nil", err)
+		}
+
+		// not/enum with nested json.Number
+		if err := sNotEnum.Validate(instSlice); err == nil {
+			t.Errorf("not/enum with nested json.Number: want error, got nil")
+		}
+	})
+
+	t.Run("uniqueItems with json.Number", func(t *testing.T) {
+		s, err := (&Schema{UniqueItems: true}).Resolve(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		inst := []any{json.Number("42"), 42.0}
+		if err := s.Validate(inst); err == nil {
+			t.Errorf("uniqueItems with json.Number and float: want duplicate error, got nil")
+		}
+	})
+
+	t.Run("if then with nested json.Number", func(t *testing.T) {
+		s := &Schema{
+			If: &Schema{
+				Properties: map[string]*Schema{
+					"meta": {
+						Const: Ptr[any](map[string]any{"level": 1}),
+					},
+				},
+				Required: []string{"meta"},
+			},
+			Then: &Schema{
+				Required: []string{"auth"},
+			},
+		}
+		r, err := s.Resolve(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		dec := json.NewDecoder(strings.NewReader(`{"meta":{"level":1}}`))
+		dec.UseNumber()
+		var doc any
+		if err := dec.Decode(&doc); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := r.Validate(doc); err == nil || !strings.Contains(err.Error(), `"auth"`) {
+			t.Errorf("if/then with nested json.Number: got %v, want missing 'auth' error", err)
+		}
+	})
 }
