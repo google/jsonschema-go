@@ -34,16 +34,16 @@ func isValidSchemaVersion(version string) bool {
 // Validate validates the instance, which must be a JSON value, against the schema.
 // It returns nil if validation is successful or an error if it is not.
 // If the schema type is "object", instance should be a map[string]any.
-// A reference cycle on the same instance, as in {"$ref": "#"}, makes Validate
-// return an error, even inside "not" or "anyOf".
+// A reference cycle on the same instance (as in {"$ref": "#"}) or an error
+// from a regexp matcher stops validation, even inside "not" or "anyOf".
 func (rs *Resolved) Validate(instance any) error {
 	if s := rs.root.Schema; !isValidSchemaVersion(s) {
 		return fmt.Errorf("cannot validate version %s, supported versions: draft-07 and draft 2020-12", s)
 	}
 	st := &state{rs: rs}
 	err := st.validate(reflect.ValueOf(instance), st.rs.root, nil)
-	if st.cycle != nil {
-		return st.cycle
+	if st.fatalErr != nil {
+		return st.fatalErr
 	}
 	return err
 }
@@ -70,8 +70,8 @@ func (rs *Resolved) validateDefaults() error {
 				return fmt.Errorf("unmarshaling default value of schema %s: %w", rs.schemaString(s), err)
 			}
 			err := st.validate(reflect.ValueOf(d), s, nil)
-			if st.cycle != nil {
-				return st.cycle
+			if st.fatalErr != nil {
+				return st.fatalErr
 			}
 			if err != nil {
 				return err
@@ -90,22 +90,38 @@ type state struct {
 	stack []*Schema
 	// stack[instanceStart:] holds the schemas being applied to the current instance.
 	instanceStart int
-	// cycle is the first reference cycle found. Validation stops there.
-	cycle error
+	// Reference cycles and regexp match errors abort validation even when
+	// a keyword such as "not" would otherwise discard a validation error.
+	fatalErr error
+}
+
+// A failed match and a matcher error have different validation semantics.
+// Preserve the first fatal error even if a surrounding keyword ignores it.
+func (st *state) match(schema *Schema, keyword, pattern string, matcher func(string) (bool, error), s string) (bool, error) {
+	if st.fatalErr != nil {
+		return false, st.fatalErr
+	}
+	matched, err := matcher(s)
+	if err != nil {
+		st.fatalErr = fmt.Errorf("validating %s: %s: matching regexp %q: %w",
+			st.rs.schemaString(schema), keyword, pattern, err)
+		return false, st.fatalErr
+	}
+	return matched, nil
 }
 
 // validate validates the reflected value of the instance.
 func (st *state) validate(instance reflect.Value, schema *Schema, callerAnns *annotations) (err error) {
-	if st.cycle != nil {
-		return st.cycle
+	if st.fatalErr != nil {
+		return st.fatalErr
 	}
 	defer wrapf(&err, "validating %s", st.rs.schemaString(schema))
 
 	// Following a reference cycle can recurse until the stack overflows, and
 	// anyOf or oneOf can reach it again by every other path.
 	if slices.Contains(st.stack[st.instanceStart:], schema) {
-		st.cycle = fmt.Errorf("reference cycle: %s is already being applied to this instance", st.rs.schemaString(schema))
-		return st.cycle
+		st.fatalErr = fmt.Errorf("reference cycle: %s is already being applied to this instance", st.rs.schemaString(schema))
+		return st.fatalErr
 	}
 
 	// Maintain a stack for dynamic schema resolution.
@@ -223,8 +239,14 @@ func (st *state) validate(instance reflect.Value, schema *Schema, callerAnns *an
 			}
 		}
 
-		if schema.Pattern != "" && !schemaInfo.pattern.MatchString(str) {
-			return fmt.Errorf("pattern: %q does not match regular expression %q", str, schema.Pattern)
+		if schema.Pattern != "" {
+			matched, err := st.match(schema, "pattern", schema.Pattern, schemaInfo.pattern, str)
+			if err != nil {
+				return err
+			}
+			if !matched {
+				return fmt.Errorf("pattern: %q does not match regular expression %q", str, schema.Pattern)
+			}
 		}
 	}
 
@@ -501,9 +523,13 @@ func (st *state) validate(instance reflect.Value, schema *Schema, callerAnns *an
 		if len(schema.PatternProperties) > 0 {
 			for prop, val := range properties(instance) {
 				// Check every matching pattern.
-				for re, schema := range schemaInfo.patternProperties {
-					if re.MatchString(prop) {
-						if err := st.validateChild(val, schema); err != nil {
+				for _, pp := range schemaInfo.patternProperties {
+					matched, err := st.match(schema, "patternProperties", pp.pattern, pp.match, prop)
+					if err != nil {
+						return err
+					}
+					if matched {
+						if err := st.validateChild(val, pp.schema); err != nil {
 							return err
 						}
 						evalProps[prop] = true
