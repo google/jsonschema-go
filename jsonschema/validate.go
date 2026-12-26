@@ -110,6 +110,41 @@ func (st *state) match(schema *Schema, keyword, pattern string, matcher func(str
 	return matched, nil
 }
 
+// otherType reports whether the instance's JSON type rules out a branch schema
+// based solely on its "type" keyword. Such a branch can neither validate nor
+// contribute annotations (annotations are only merged on success), and its
+// error would format the whole instance.
+//
+// Schemas with a $ref or $dynamicRef are never skipped: in draft 2020-12, a
+// $ref is evaluated before "type" and can contribute annotations even when the
+// type check subsequently fails, and following a $ref can detect a reference
+// cycle. A non-JSON instance is also left to validate so it produces its usual
+// error.
+func otherType(instance reflect.Value, ss *Schema) bool {
+	if ss.Ref != "" || ss.DynamicRef != "" {
+		return false
+	}
+	gotType, ok := jsonType(instance)
+	if !ok {
+		return false
+	}
+	matches := func(t string) bool {
+		return gotType == t || gotType == "integer" && t == "number"
+	}
+	if ss.Type != "" {
+		return !matches(ss.Type)
+	}
+	if ss.Types != nil {
+		for _, t := range ss.Types {
+			if matches(t) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
 // validate validates the reflected value of the instance.
 func (st *state) validate(instance reflect.Value, schema *Schema, callerAnns *annotations) (err error) {
 	if st.fatalErr != nil {
@@ -307,14 +342,31 @@ func (st *state) validate(instance reflect.Value, schema *Schema, callerAnns *an
 		}
 	}
 	if schema.AnyOf != nil {
-		// We must visit them all, to collect annotations.
-		var errs []error
-		for _, ss := range schema.AnyOf {
-			if err := st.validate(instance, ss, &anns); err != nil {
-				errs = append(errs, err)
+		// We must visit all branches that can match, to collect annotations.
+		// A branch whose "type" alone rules out the instance cannot succeed and
+		// contributes no annotations, so skip it. In particular, its type error
+		// would format the entire instance (which can be large) even though the
+		// error is discarded as soon as another branch matches.
+		errs := make([]error, len(schema.AnyOf))
+		matched := false
+		for i, ss := range schema.AnyOf {
+			if otherType(instance, ss) {
+				continue
+			}
+			err := st.validate(instance, ss, &anns)
+			errs[i] = err
+			if err == nil {
+				matched = true
 			}
 		}
-		if len(errs) == len(schema.AnyOf) {
+		if !matched {
+			// Build the errors of the skipped branches only now, in their
+			// original order, so the error message is unchanged.
+			for i, ss := range schema.AnyOf {
+				if errs[i] == nil {
+					errs[i] = st.validate(instance, ss, nil)
+				}
+			}
 			return fmt.Errorf("anyOf: did not validate against any of %v:\n%v",
 				schema.AnyOf, errors.Join(errs...))
 		}
@@ -323,6 +375,9 @@ func (st *state) validate(instance reflect.Value, schema *Schema, callerAnns *an
 		// Exactly one.
 		var okSchema *Schema
 		for _, ss := range schema.OneOf {
+			if otherType(instance, ss) {
+				continue
+			}
 			if valid(ss, &anns) {
 				if okSchema != nil {
 					return fmt.Errorf("oneOf: validated against both %v and %v", okSchema, ss)
