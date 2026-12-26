@@ -589,6 +589,8 @@ func (r *resolver) resolveRef(rs *Resolved, s *Schema, ref string) (_ *Schema, d
 	fraglessRefURI := &u
 	// Look it up locally.
 	referencedSchema := rs.resolvedURIs[fraglessRefURI.String()]
+	// The infos of the document that contains referencedSchema.
+	infos := rs.resolvedInfos
 	if referencedSchema == nil {
 		// The schema is remote. Maybe we've already loaded it.
 		// We assume that the non-fragment part of refURI refers to a top-level schema
@@ -598,6 +600,9 @@ func (r *resolver) resolveRef(rs *Resolved, s *Schema, ref string) (_ *Schema, d
 		// TODO: support that case.
 		if lrs := r.loaded[fraglessRefURI.String()]; lrs != nil {
 			referencedSchema = lrs.root
+			// rs may not have this schema's infos, because they are copied only
+			// to the document that loaded it.
+			infos = lrs.resolvedInfos
 		} else {
 			// Try to load the schema.
 			ls, err := r.opts.Loader(fraglessRefURI)
@@ -630,8 +635,7 @@ func (r *resolver) resolveRef(rs *Resolved, s *Schema, ref string) (_ *Schema, d
 	// A JSON Pointer is either the empty string or begins with a '/',
 	// whereas anchors are always non-empty strings that don't contain slashes.
 	if frag != "" && !strings.HasPrefix(frag, "/") {
-		resInfo := rs.resolvedInfos[referencedSchema]
-		info, found := resInfo.anchors[frag]
+		info, found := infos[referencedSchema].anchors[frag]
 
 		if !found {
 			return nil, "", fmt.Errorf("no anchor %q in %s", frag, s)

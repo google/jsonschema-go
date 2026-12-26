@@ -500,3 +500,71 @@ func TestRefCycle(t *testing.T) {
 		t.Errorf("Validate returned error %v, want a reference cycle", err)
 	}
 }
+
+func TestRefAnchorInLoadedSchema(t *testing.T) {
+	// Verify that a ref can use an anchor in a remote schema that has already been
+	// loaded by a different schema.
+	const draft7 = `"$schema": "http://json-schema.org/draft-07/schema#"`
+	for _, tt := range []struct {
+		name    string
+		schemas map[string]string
+	}{
+		{
+			"shared",
+			map[string]string{
+				"root": `{"allOf": [{"$ref": "a#str"}, {"$ref": "b"}]}`,
+				"a":    `{"$defs": {"s": {"$anchor": "str", "type": "string"}}}`,
+				"b":    `{"$ref": "a#str"}`,
+			},
+		},
+		{
+			"cycle",
+			map[string]string{
+				"root": `{"$ref": "a", "$defs": {"s": {"$anchor": "str", "type": "string"}}}`,
+				"a":    `{"$ref": "root#str"}`,
+			},
+		},
+		{
+			"dynamic",
+			map[string]string{
+				"root": `{"$ref": "a", "$defs": {"s": {"$dynamicAnchor": "str", "type": "string"}}}`,
+				"a":    `{"$dynamicRef": "root#str"}`,
+			},
+		},
+		{
+			"draft7",
+			map[string]string{
+				"root": `{` + draft7 + `, "allOf": [{"$ref": "a"}], "definitions": {"s": {"$id": "#str", "type": "string"}}}`,
+				"a":    `{` + draft7 + `, "$ref": "root#str"}`,
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			loader := func(uri *url.URL) (*Schema, error) {
+				data, ok := tt.schemas[uri.Path[1:]]
+				if !ok {
+					return nil, errors.New("not found")
+				}
+				var s Schema
+				if err := json.Unmarshal([]byte(data), &s); err != nil {
+					return nil, err
+				}
+				return &s, nil
+			}
+			root, err := loader(&url.URL{Path: "/root"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			rs, err := root.Resolve(&ResolveOptions{BaseURI: "http://a.com/root", Loader: loader})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := rs.Validate("x"); err != nil {
+				t.Errorf("Validate(string) returned error %v, want nil", err)
+			}
+			if err := rs.Validate(1); err == nil {
+				t.Error("Validate(int) succeeded, want an error")
+			}
+		})
+	}
+}
