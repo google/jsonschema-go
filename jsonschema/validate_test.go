@@ -1064,3 +1064,78 @@ func TestValidateJSONNumber(t *testing.T) {
 		}
 	})
 }
+
+// TestValidateLogicTypeSkip verifies that anyOf/oneOf branches ruled out by
+// their "type" keyword are skipped on the success path, without changing
+// error messages, annotations, or $ref handling.
+func TestValidateLogicTypeSkip(t *testing.T) {
+	resolve := func(t *testing.T, s string) *Resolved {
+		t.Helper()
+		var sc Schema
+		if err := json.Unmarshal([]byte(s), &sc); err != nil {
+			t.Fatal(err)
+		}
+		r, err := sc.Resolve(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+
+	t.Run("anyOf error message unchanged", func(t *testing.T) {
+		r := resolve(t, `{"anyOf":[{"type":"null"},{"type":"string"},{"type":"integer"}]}`)
+		want := `validating root: anyOf: did not validate against any of [<anonymous schema> <anonymous schema> <anonymous schema>]:
+validating /anyOf/0: type: true has type "boolean", want "null"
+validating /anyOf/1: type: true has type "boolean", want "string"
+validating /anyOf/2: type: true has type "boolean", want "integer"`
+		if err := r.Validate(true); err == nil || err.Error() != want {
+			t.Errorf("got %q, want %q", err, want)
+		}
+	})
+
+	t.Run("annotations preserved", func(t *testing.T) {
+		for _, kw := range []string{"anyOf", "oneOf"} {
+			s := `{"` + kw + `":[{"type":"null"},{"type":"object","properties":{"a":true},"required":["a"]}],"unevaluatedProperties":false}`
+			r := resolve(t, s)
+			if err := r.Validate(map[string]any{"a": 1}); err != nil {
+				t.Errorf("%s: got %v, want nil", kw, err)
+			}
+			if err := r.Validate(map[string]any{"a": 1, "b": 2}); err == nil || !strings.Contains(err.Error(), "unevaluatedProperties") {
+				t.Errorf("%s: got %v, want unevaluatedProperties error", kw, err)
+			}
+		}
+	})
+
+	t.Run("integer subsumed by number", func(t *testing.T) {
+		for _, kw := range []string{"anyOf", "oneOf"} {
+			r := resolve(t, `{"`+kw+`":[{"type":"null"},{"type":"number"}]}`)
+			if err := r.Validate(2); err != nil {
+				t.Errorf("%s: got %v, want nil", kw, err)
+			}
+		}
+	})
+
+	t.Run("ref branch not skipped", func(t *testing.T) {
+		r := resolve(t, `{"anyOf":[{"$ref":"#","type":"null"}]}`)
+		if err := r.Validate(42); err == nil || !strings.Contains(err.Error(), "reference cycle") {
+			t.Errorf("got %v, want reference cycle error", err)
+		}
+	})
+
+	t.Run("large instance does not format discarded type errors", func(t *testing.T) {
+		rows := make([]any, 100_000)
+		for i := range rows {
+			rows[i] = i
+		}
+		r := resolve(t, `{"anyOf":[{"type":"null"},{"type":"array"}]}`)
+		// Without skipping the mismatched branch, each Validate formats the
+		// whole 100k-element array into a discarded error (~65 allocations).
+		if allocs := testing.AllocsPerRun(3, func() {
+			if err := r.Validate(rows); err != nil {
+				t.Fatal(err)
+			}
+		}); allocs > 30 {
+			t.Errorf("got %.0f allocations, want <= 30", allocs)
+		}
+	})
+}
