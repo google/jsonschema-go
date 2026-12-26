@@ -851,7 +851,8 @@ func (st *state) applyDefaults(instancep reflect.Value, schema *Schema) (err err
 }
 
 // schemaHasDefaultsInProperties reports whether s or any descendant schema under
-// its Properties contains a default. Only walks Properties to match ApplyDefaults semantics.
+// its Properties contains a default. Only walks Properties, and skips required ones,
+// to match ApplyDefaults semantics.
 func schemaHasDefaultsInProperties(s *Schema) bool {
 	if s == nil {
 		return false
@@ -860,8 +861,8 @@ func schemaHasDefaultsInProperties(s *Schema) bool {
 		return true
 	}
 	if s.Properties != nil {
-		for _, ss := range s.Properties {
-			if schemaHasDefaultsInProperties(ss) {
+		for prop, ss := range s.Properties {
+			if !slices.Contains(s.Required, prop) && schemaHasDefaultsInProperties(ss) {
 				return true
 			}
 		}
