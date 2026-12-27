@@ -132,11 +132,11 @@ func falseSchema() *Schema {
 	return &Schema{Not: &Schema{}}
 }
 
-// True returns a Schema that validates any JSON value.
+// True returns a new Schema tree that validates any JSON value.
 // It is equivalent to the empty schema ({}), which marshals to the JSON literal true.
 func True() *Schema { return &Schema{} }
 
-// False returns a Schema that validates no JSON value.
+// False returns a new Schema tree that validates no JSON value.
 // It is equivalent to the schema {"not": {}}, which marshals to the JSON literal false.
 func False() *Schema { return falseSchema() }
 
