@@ -41,7 +41,7 @@ func (rs *Resolved) Validate(instance any) error {
 		return fmt.Errorf("cannot validate version %s, supported versions: draft-07 and draft 2020-12", s)
 	}
 	st := &state{rs: rs}
-	err := st.validate(reflect.ValueOf(instance), st.rs.root, nil)
+	err := st.validateAny(instance, st.rs.root, nil)
 	if st.fatalErr != nil {
 		return st.fatalErr
 	}
@@ -111,25 +111,40 @@ func (st *state) match(schema *Schema, keyword, pattern string, matcher func(str
 }
 
 // validate validates the reflected value of the instance.
-func (st *state) validate(instance reflect.Value, schema *Schema, callerAnns *annotations) (err error) {
+func (st *state) validate(instance reflect.Value, schema *Schema, callerAnns *annotations) error {
 	if st.fatalErr != nil {
 		return st.fatalErr
 	}
-	defer wrapf(&err, "validating %s", st.rs.schemaString(schema))
-
 	// Following a reference cycle can recurse until the stack overflows, and
 	// anyOf or oneOf can reach it again by every other path.
 	if slices.Contains(st.stack[st.instanceStart:], schema) {
 		st.fatalErr = fmt.Errorf("reference cycle: %s is already being applied to this instance", st.rs.schemaString(schema))
 		return st.fatalErr
 	}
+	st.stack = append(st.stack, schema)
+	err := st.validateReflect(instance, schema, callerAnns)
+	st.stack = st.stack[:len(st.stack)-1]
+	if err != nil {
+		return &validatePathError{schema: st.rs.schemaString(schema), err: err}
+	}
+	return nil
+}
 
-	// Maintain a stack for dynamic schema resolution.
-	st.stack = append(st.stack, schema) // push
-	defer func() {
-		st.stack = st.stack[:len(st.stack)-1] // pop
-	}()
+// A validatePathError wraps a validation error with the schema being applied.
+type validatePathError struct {
+	schema string
+	err    error
+}
 
+func (e *validatePathError) Error() string {
+	return "validating " + e.schema + ": " + e.err.Error()
+}
+
+func (e *validatePathError) Unwrap() error { return e.err }
+
+// validateReflect validates a reflected value. The caller must have updated the
+// schema stack and handled cycle detection and error wrapping.
+func (st *state) validateReflect(instance reflect.Value, schema *Schema, callerAnns *annotations) error {
 	// We checked for nil schemas in [Schema.Resolve].
 	assert(schema != nil, "nil schema")
 
@@ -547,8 +562,7 @@ func (st *state) validate(instance reflect.Value, schema *Schema, callerAnns *an
 			// default validation.
 			//
 			// Note: this is much faster than comparing with falseSchema using Equal.
-			isFalsy := schema.AdditionalProperties.Not != nil && reflect.ValueOf(*schema.AdditionalProperties.Not).IsZero()
-			if isFalsy {
+			if schemaInfo.additionalPropertiesFalsy {
 				var disallowed []string
 				for prop := range properties(instance) {
 					if !evalProps[prop] {
@@ -694,8 +708,9 @@ func (st *state) validate(instance reflect.Value, schema *Schema, callerAnns *an
 func (st *state) validateChild(instance reflect.Value, schema *Schema) error {
 	start := st.instanceStart
 	st.instanceStart = len(st.stack)
-	defer func() { st.instanceStart = start }()
-	return st.validate(instance, schema, nil)
+	err := st.validate(instance, schema, nil)
+	st.instanceStart = start
+	return err
 }
 
 // resolveDynamicRef returns the schema referred to by the argument schema's

@@ -273,31 +273,37 @@ func jsonNumber(v reflect.Value) (*big.Rat, bool) {
 	for v.Kind() == reflect.Interface && !v.IsNil() {
 		v = v.Elem()
 	}
-	r := new(big.Rat)
-	switch {
-	case !v.IsValid():
+	if !v.IsValid() {
 		return nil, false
-	case v.CanInt():
-		r.SetInt64(v.Int())
-	case v.CanUint():
-		r.SetUint64(v.Uint())
-	case v.CanFloat():
+	}
+	if v.CanInt() {
+		return new(big.Rat).SetInt64(v.Int()), true
+	}
+	if v.CanUint() {
+		return new(big.Rat).SetUint64(v.Uint()), true
+	}
+	if v.CanFloat() {
+		r := new(big.Rat)
 		r.SetFloat64(v.Float())
-	default:
-		jn, ok := v.Interface().(json.Number)
-		if !ok {
-			return nil, false
-		}
-		s := jn.String()
-		if !isValidJSONNumber(s) {
-			return nil, false
-		}
-		if _, ok := r.SetString(s); !ok {
-			// This can fail in rare cases; for example, "1e9999999".
-			// That is a valid JSON number, since the spec puts no limit on the size
-			// of the exponent.
-			return nil, false
-		}
+		return r, true
+	}
+	if v.Type() != jsonNumberType {
+		return nil, false
+	}
+	jn, ok := v.Interface().(json.Number)
+	if !ok {
+		return nil, false
+	}
+	s := jn.String()
+	if !isValidJSONNumber(s) {
+		return nil, false
+	}
+	r := new(big.Rat)
+	if _, ok := r.SetString(s); !ok {
+		// This can fail in rare cases; for example, "1e9999999".
+		// That is a valid JSON number, since the spec puts no limit on the size
+		// of the exponent.
+		return nil, false
 	}
 	return r, true
 }
