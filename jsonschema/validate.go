@@ -356,136 +356,8 @@ func (st *state) validate(instance reflect.Value, schema *Schema, callerAnns *an
 
 	// arrays
 	if instance.Kind() == reflect.Array || instance.Kind() == reflect.Slice {
-		// Handle both draft-07 and draft 2020-12
-		// https://json-schema.org/draft/2020-12/json-schema-core#section-10.3.1
-		// This validate call doesn't collect annotations for the items of the instance; they are separate
-		// instances in their own right.
-		// TODO(jba): if the test suite doesn't cover this case, add a test. For example, nested arrays.
-		if st.rs.draft == draft7 {
-			// For draft-07: additionalItems applies to remaining items after items array.
-			// If items is a Schema or if items is not set, additionalItems should be ignored
-			if schema.ItemsArray != nil {
-				for i, ischema := range schema.ItemsArray {
-					if i >= instance.Len() {
-						break // shorter is OK
-					}
-					if err := st.validateChild(instance.Index(i), ischema); err != nil {
-						return err
-					}
-				}
-				anns.noteEndIndex(min(len(schema.ItemsArray), instance.Len()))
-				if schema.AdditionalItems != nil {
-					for i := len(schema.ItemsArray); i < instance.Len(); i++ {
-						if err := st.validateChild(instance.Index(i), schema.AdditionalItems); err != nil {
-							return err
-						}
-					}
-					anns.allItems = true
-				}
-			} else if schema.Items != nil {
-				for i := 0; i < instance.Len(); i++ {
-					if err := st.validateChild(instance.Index(i), schema.Items); err != nil {
-						return err
-					}
-				}
-				// Note that all the items in this array have been validated.
-				anns.allItems = true
-			}
-		} else if st.rs.draft == draft2020 {
-			// For draft 2020-12: items applies to remaining items after prefixItems
-			for i, ischema := range schema.PrefixItems {
-				if i >= instance.Len() {
-					break // shorter is OK
-				}
-				if err := st.validateChild(instance.Index(i), ischema); err != nil {
-					return err
-				}
-			}
-			anns.noteEndIndex(min(len(schema.PrefixItems), instance.Len()))
-			if schema.Items != nil {
-				for i := len(schema.PrefixItems); i < instance.Len(); i++ {
-					if err := st.validateChild(instance.Index(i), schema.Items); err != nil {
-						return err
-					}
-				}
-				// Note that all the items in this array have been validated.
-				anns.allItems = true
-			}
-		}
-		nContains := 0
-		if schema.Contains != nil {
-			for i := range instance.Len() {
-				if err := st.validateChild(instance.Index(i), schema.Contains); err == nil {
-					nContains++
-					anns.noteIndex(i)
-				}
-			}
-			if nContains == 0 && (schema.MinContains == nil || *schema.MinContains > 0) {
-				return fmt.Errorf("contains: %s does not have an item matching %s", instance, schema.Contains)
-			}
-		}
-
-		// https://json-schema.org/draft/2020-12/draft-bhutton-json-schema-validation-01#section-6.4
-		// TODO(jba): check that these next four keywords' values are integers.
-		if schema.MinContains != nil && schema.Contains != nil {
-			if m := *schema.MinContains; nContains < m {
-				return fmt.Errorf("minContains: contains validated %d items, less than %d", nContains, m)
-			}
-		}
-		if schema.MaxContains != nil && schema.Contains != nil {
-			if m := *schema.MaxContains; nContains > m {
-				return fmt.Errorf("maxContains: contains validated %d items, greater than %d", nContains, m)
-			}
-		}
-		if schema.MinItems != nil {
-			if m := *schema.MinItems; instance.Len() < m {
-				return fmt.Errorf("minItems: array length %d is less than %d", instance.Len(), m)
-			}
-		}
-		if schema.MaxItems != nil {
-			if m := *schema.MaxItems; instance.Len() > m {
-				return fmt.Errorf("maxItems: array length %d is greater than %d", instance.Len(), m)
-			}
-		}
-		if schema.UniqueItems {
-			if instance.Len() > 1 {
-				// Hash each item and compare the hashes.
-				// If two hashes differ, the items differ.
-				// If two hashes are the same, compare the collisions for equality.
-				// (The same logic as hash table lookup.)
-				// TODO(jba): Use container/hash.Map when it becomes available (https://go.dev/issue/69559),
-				hashes := map[uint64][]int{} // from hash to indices
-				seed := maphash.MakeSeed()
-				for i := range instance.Len() {
-					item := instance.Index(i)
-					var h maphash.Hash
-					h.SetSeed(seed)
-					hashValue(&h, item)
-					hv := h.Sum64()
-					if sames := hashes[hv]; len(sames) > 0 {
-						for _, j := range sames {
-							if equalValue(item, instance.Index(j)) {
-								return fmt.Errorf("uniqueItems: array items %d and %d are equal", i, j)
-							}
-						}
-					}
-					hashes[hv] = append(hashes[hv], i)
-				}
-			}
-		}
-
-		// https://json-schema.org/draft/2020-12/json-schema-core#section-11.2
-		if schema.UnevaluatedItems != nil && !anns.allItems {
-			// Apply this subschema to all items in the array that haven't been successfully validated.
-			// That includes validations by subschemas on the same instance, like allOf.
-			for i := anns.endIndex; i < instance.Len(); i++ {
-				if !anns.evaluatedIndexes[i] {
-					if err := st.validateChild(instance.Index(i), schema.UnevaluatedItems); err != nil {
-						return err
-					}
-				}
-			}
-			anns.allItems = true
+		if err := st.validateArray(instance, schema, &anns); err != nil {
+			return err
 		}
 	}
 
@@ -496,196 +368,345 @@ func (st *state) validate(instance reflect.Value, schema *Schema, callerAnns *an
 		return errors.New("cannot validate against a struct; see https://github.com/google/jsonschema-go/issues/23 for details")
 	}
 	if instance.Kind() == reflect.Map {
-		if kt := instance.Type().Key(); kt.Kind() != reflect.String {
-			return fmt.Errorf("map key type %s is not a string", kt)
-		}
-		// Track the evaluated properties for just this schema, to support additionalProperties.
-		// If we used anns here, then we'd be including properties evaluated in subschemas
-		// from allOf, etc., which additionalProperties shouldn't observe.
-		evalProps := map[string]bool{}
-		for prop, subschema := range schema.Properties {
-			val := property(instance, prop)
-			if !val.IsValid() {
-				// It's OK if the instance doesn't have the property.
-				continue
-			}
-			// If the instance is a struct and an optional property has the zero
-			// value, then we could interpret it as present or missing. Be generous:
-			// assume it's missing, and thus always validates successfully.
-			if instance.Kind() == reflect.Struct && val.IsZero() && !schemaInfo.isRequired[prop] {
-				continue
-			}
-			if err := st.validateChild(val, subschema); err != nil {
-				return err
-			}
-			evalProps[prop] = true
-		}
-		if len(schema.PatternProperties) > 0 {
-			for prop, val := range properties(instance) {
-				// Check every matching pattern.
-				for _, pp := range schemaInfo.patternProperties {
-					matched, err := st.match(schema, "patternProperties", pp.pattern, pp.match, prop)
-					if err != nil {
-						return err
-					}
-					if matched {
-						if err := st.validateChild(val, pp.schema); err != nil {
-							return err
-						}
-						evalProps[prop] = true
-					}
-				}
-			}
-		}
-		if schema.AdditionalProperties != nil {
-			// Special case for a better error message when additional properties is
-			// 'falsy'
-			//
-			// If additionalProperties is {"not":{}} (which is how we
-			// unmarshal "false"), we can produce a better error message that
-			// summarizes all the extra properties. Otherwise, we fall back to the
-			// default validation.
-			//
-			// Note: this is much faster than comparing with falseSchema using Equal.
-			isFalsy := schema.AdditionalProperties.Not != nil && reflect.ValueOf(*schema.AdditionalProperties.Not).IsZero()
-			if isFalsy {
-				var disallowed []string
-				for prop := range properties(instance) {
-					if !evalProps[prop] {
-						disallowed = append(disallowed, prop)
-					}
-				}
-				if len(disallowed) > 0 {
-					return fmt.Errorf("unexpected additional properties %q", disallowed)
-				}
-			} else {
-				// Apply to all properties not handled above.
-				for prop, val := range properties(instance) {
-					if !evalProps[prop] {
-						if err := st.validateChild(val, schema.AdditionalProperties); err != nil {
-							return err
-						}
-						evalProps[prop] = true
-					}
-				}
-			}
-		}
-		anns.noteProperties(evalProps)
-		if schema.PropertyNames != nil {
-			// Note: properties unnecessarily fetches each value. We could define a propertyNames function
-			// if performance ever matters.
-			for prop := range properties(instance) {
-				if err := st.validateChild(reflect.ValueOf(prop), schema.PropertyNames); err != nil {
-					return err
-				}
-			}
-		}
-
-		// https://json-schema.org/draft/2020-12/draft-bhutton-json-schema-validation-01#section-6.5
-		var min, max int
-		if schema.MinProperties != nil || schema.MaxProperties != nil {
-			min, max = numPropertiesBounds(instance, schemaInfo.isRequired)
-		}
-		if schema.MinProperties != nil {
-			if n, m := max, *schema.MinProperties; n < m {
-				return fmt.Errorf("minProperties: object has %d properties, less than %d", n, m)
-			}
-		}
-		if schema.MaxProperties != nil {
-			if n, m := min, *schema.MaxProperties; n > m {
-				return fmt.Errorf("maxProperties: object has %d properties, greater than %d", n, m)
-			}
-		}
-
-		hasProperty := func(prop string) bool {
-			return property(instance, prop).IsValid()
-		}
-
-		missingProperties := func(props []string) []string {
-			var missing []string
-			for _, p := range props {
-				if !hasProperty(p) {
-					missing = append(missing, p)
-				}
-			}
-			return missing
-		}
-
-		if schema.Required != nil {
-			if m := missingProperties(schema.Required); len(m) > 0 {
-				return fmt.Errorf("required: missing properties: %q", m)
-			}
-		}
-
-		if st.rs.draft == draft7 {
-			if schema.DependencyStrings != nil {
-				for dprop, dstrings := range schema.DependencyStrings {
-					if hasProperty(dprop) {
-						if m := missingProperties(dstrings); len(m) > 0 {
-							return fmt.Errorf("dependentRequired[%q]: missing properties %q", dprop, m)
-						}
-					}
-				}
-			}
-			if schema.DependencySchemas != nil {
-				for dprop, dschema := range schema.DependencySchemas {
-					if hasProperty(dprop) {
-						err := st.validate(instance, dschema, &anns)
-						if err != nil {
-							return err
-						}
-					}
-				}
-			}
-		} else if st.rs.draft == draft2020 {
-			if schema.DependentRequired != nil {
-				// "Validation succeeds if, for each name that appears in both the instance
-				// and as a name within this keyword's value, every item in the corresponding
-				// array is also the name of a property in the instance." §6.5.4
-				for dprop, reqs := range schema.DependentRequired {
-					if hasProperty(dprop) {
-						if m := missingProperties(reqs); len(m) > 0 {
-							return fmt.Errorf("dependentRequired[%q]: missing properties %q", dprop, m)
-						}
-					}
-				}
-			}
-
-			// https://json-schema.org/draft/2020-12/json-schema-core#section-10.2.2.4
-			if schema.DependentSchemas != nil {
-				// This does not collect annotations, although it seems like it should.
-				for dprop, ss := range schema.DependentSchemas {
-					if hasProperty(dprop) {
-						// TODO: include dependentSchemas[dprop] in the errors.
-						err := st.validate(instance, ss, &anns)
-						if err != nil {
-							return err
-						}
-					}
-				}
-			}
-		}
-
-		if schema.UnevaluatedProperties != nil && !anns.allProperties {
-			// This looks a lot like AdditionalProperties, but depends on in-place keywords like allOf
-			// in addition to sibling keywords.
-			for prop, val := range properties(instance) {
-				if !anns.evaluatedProperties[prop] {
-					if err := st.validateChild(val, schema.UnevaluatedProperties); err != nil {
-						return err
-					}
-				}
-			}
-			// The spec says the annotation should be the set of evaluated properties, but we can optimize
-			// by setting a single boolean, since after this succeeds all properties will be validated.
-			// See https://json-schema.slack.com/archives/CT7FF623C/p1745592564381459.
-			anns.allProperties = true
+		if err := st.validateObject(instance, schema, schemaInfo, &anns); err != nil {
+			return err
 		}
 	}
 
 	if callerAnns != nil {
 		// Our caller wants to know what we've validated.
 		callerAnns.merge(&anns)
+	}
+	return nil
+}
+
+// validateArray applies the array keywords of schema to instance, which must be
+// an array or a slice.
+//
+// It and validateObject are separate from validate because validate calls itself
+// for every nested value, so it needs a small stack frame.
+func (st *state) validateArray(instance reflect.Value, schema *Schema, anns *annotations) error {
+	// Handle both draft-07 and draft 2020-12
+	// https://json-schema.org/draft/2020-12/json-schema-core#section-10.3.1
+	// This validate call doesn't collect annotations for the items of the instance; they are separate
+	// instances in their own right.
+	// TODO(jba): if the test suite doesn't cover this case, add a test. For example, nested arrays.
+	if st.rs.draft == draft7 {
+		// For draft-07: additionalItems applies to remaining items after items array.
+		// If items is a Schema or if items is not set, additionalItems should be ignored
+		if schema.ItemsArray != nil {
+			for i, ischema := range schema.ItemsArray {
+				if i >= instance.Len() {
+					break // shorter is OK
+				}
+				if err := st.validateChild(instance.Index(i), ischema); err != nil {
+					return err
+				}
+			}
+			anns.noteEndIndex(min(len(schema.ItemsArray), instance.Len()))
+			if schema.AdditionalItems != nil {
+				for i := len(schema.ItemsArray); i < instance.Len(); i++ {
+					if err := st.validateChild(instance.Index(i), schema.AdditionalItems); err != nil {
+						return err
+					}
+				}
+				anns.allItems = true
+			}
+		} else if schema.Items != nil {
+			for i := 0; i < instance.Len(); i++ {
+				if err := st.validateChild(instance.Index(i), schema.Items); err != nil {
+					return err
+				}
+			}
+			// Note that all the items in this array have been validated.
+			anns.allItems = true
+		}
+	} else if st.rs.draft == draft2020 {
+		// For draft 2020-12: items applies to remaining items after prefixItems
+		for i, ischema := range schema.PrefixItems {
+			if i >= instance.Len() {
+				break // shorter is OK
+			}
+			if err := st.validateChild(instance.Index(i), ischema); err != nil {
+				return err
+			}
+		}
+		anns.noteEndIndex(min(len(schema.PrefixItems), instance.Len()))
+		if schema.Items != nil {
+			for i := len(schema.PrefixItems); i < instance.Len(); i++ {
+				if err := st.validateChild(instance.Index(i), schema.Items); err != nil {
+					return err
+				}
+			}
+			// Note that all the items in this array have been validated.
+			anns.allItems = true
+		}
+	}
+	nContains := 0
+	if schema.Contains != nil {
+		for i := range instance.Len() {
+			if err := st.validateChild(instance.Index(i), schema.Contains); err == nil {
+				nContains++
+				anns.noteIndex(i)
+			}
+		}
+		if nContains == 0 && (schema.MinContains == nil || *schema.MinContains > 0) {
+			return fmt.Errorf("contains: %s does not have an item matching %s", instance, schema.Contains)
+		}
+	}
+
+	// https://json-schema.org/draft/2020-12/draft-bhutton-json-schema-validation-01#section-6.4
+	// TODO(jba): check that these next four keywords' values are integers.
+	if schema.MinContains != nil && schema.Contains != nil {
+		if m := *schema.MinContains; nContains < m {
+			return fmt.Errorf("minContains: contains validated %d items, less than %d", nContains, m)
+		}
+	}
+	if schema.MaxContains != nil && schema.Contains != nil {
+		if m := *schema.MaxContains; nContains > m {
+			return fmt.Errorf("maxContains: contains validated %d items, greater than %d", nContains, m)
+		}
+	}
+	if schema.MinItems != nil {
+		if m := *schema.MinItems; instance.Len() < m {
+			return fmt.Errorf("minItems: array length %d is less than %d", instance.Len(), m)
+		}
+	}
+	if schema.MaxItems != nil {
+		if m := *schema.MaxItems; instance.Len() > m {
+			return fmt.Errorf("maxItems: array length %d is greater than %d", instance.Len(), m)
+		}
+	}
+	if schema.UniqueItems {
+		if instance.Len() > 1 {
+			// Hash each item and compare the hashes.
+			// If two hashes differ, the items differ.
+			// If two hashes are the same, compare the collisions for equality.
+			// (The same logic as hash table lookup.)
+			// TODO(jba): Use container/hash.Map when it becomes available (https://go.dev/issue/69559),
+			hashes := map[uint64][]int{} // from hash to indices
+			seed := maphash.MakeSeed()
+			for i := range instance.Len() {
+				item := instance.Index(i)
+				var h maphash.Hash
+				h.SetSeed(seed)
+				hashValue(&h, item)
+				hv := h.Sum64()
+				if sames := hashes[hv]; len(sames) > 0 {
+					for _, j := range sames {
+						if equalValue(item, instance.Index(j)) {
+							return fmt.Errorf("uniqueItems: array items %d and %d are equal", i, j)
+						}
+					}
+				}
+				hashes[hv] = append(hashes[hv], i)
+			}
+		}
+	}
+
+	// https://json-schema.org/draft/2020-12/json-schema-core#section-11.2
+	if schema.UnevaluatedItems != nil && !anns.allItems {
+		// Apply this subschema to all items in the array that haven't been successfully validated.
+		// That includes validations by subschemas on the same instance, like allOf.
+		for i := anns.endIndex; i < instance.Len(); i++ {
+			if !anns.evaluatedIndexes[i] {
+				if err := st.validateChild(instance.Index(i), schema.UnevaluatedItems); err != nil {
+					return err
+				}
+			}
+		}
+		anns.allItems = true
+	}
+	return nil
+}
+
+// validateObject applies the object keywords of schema to instance, which must be
+// a map.
+func (st *state) validateObject(instance reflect.Value, schema *Schema, schemaInfo *resolvedInfo, anns *annotations) error {
+	if kt := instance.Type().Key(); kt.Kind() != reflect.String {
+		return fmt.Errorf("map key type %s is not a string", kt)
+	}
+	// Track the evaluated properties for just this schema, to support additionalProperties.
+	// If we used anns here, then we'd be including properties evaluated in subschemas
+	// from allOf, etc., which additionalProperties shouldn't observe.
+	evalProps := map[string]bool{}
+	for prop, subschema := range schema.Properties {
+		val := property(instance, prop)
+		if !val.IsValid() {
+			// It's OK if the instance doesn't have the property.
+			continue
+		}
+		// If the instance is a struct and an optional property has the zero
+		// value, then we could interpret it as present or missing. Be generous:
+		// assume it's missing, and thus always validates successfully.
+		if instance.Kind() == reflect.Struct && val.IsZero() && !schemaInfo.isRequired[prop] {
+			continue
+		}
+		if err := st.validateChild(val, subschema); err != nil {
+			return err
+		}
+		evalProps[prop] = true
+	}
+	if len(schema.PatternProperties) > 0 {
+		for prop, val := range properties(instance) {
+			// Check every matching pattern.
+			for _, pp := range schemaInfo.patternProperties {
+				matched, err := st.match(schema, "patternProperties", pp.pattern, pp.match, prop)
+				if err != nil {
+					return err
+				}
+				if matched {
+					if err := st.validateChild(val, pp.schema); err != nil {
+						return err
+					}
+					evalProps[prop] = true
+				}
+			}
+		}
+	}
+	if schema.AdditionalProperties != nil {
+		// Special case for a better error message when additional properties is
+		// 'falsy'
+		//
+		// If additionalProperties is {"not":{}} (which is how we
+		// unmarshal "false"), we can produce a better error message that
+		// summarizes all the extra properties. Otherwise, we fall back to the
+		// default validation.
+		//
+		// Note: this is much faster than comparing with falseSchema using Equal.
+		isFalsy := schema.AdditionalProperties.Not != nil && reflect.ValueOf(*schema.AdditionalProperties.Not).IsZero()
+		if isFalsy {
+			var disallowed []string
+			for prop := range properties(instance) {
+				if !evalProps[prop] {
+					disallowed = append(disallowed, prop)
+				}
+			}
+			if len(disallowed) > 0 {
+				return fmt.Errorf("unexpected additional properties %q", disallowed)
+			}
+		} else {
+			// Apply to all properties not handled above.
+			for prop, val := range properties(instance) {
+				if !evalProps[prop] {
+					if err := st.validateChild(val, schema.AdditionalProperties); err != nil {
+						return err
+					}
+					evalProps[prop] = true
+				}
+			}
+		}
+	}
+	anns.noteProperties(evalProps)
+	if schema.PropertyNames != nil {
+		// Note: properties unnecessarily fetches each value. We could define a propertyNames function
+		// if performance ever matters.
+		for prop := range properties(instance) {
+			if err := st.validateChild(reflect.ValueOf(prop), schema.PropertyNames); err != nil {
+				return err
+			}
+		}
+	}
+
+	// https://json-schema.org/draft/2020-12/draft-bhutton-json-schema-validation-01#section-6.5
+	var min, max int
+	if schema.MinProperties != nil || schema.MaxProperties != nil {
+		min, max = numPropertiesBounds(instance, schemaInfo.isRequired)
+	}
+	if schema.MinProperties != nil {
+		if n, m := max, *schema.MinProperties; n < m {
+			return fmt.Errorf("minProperties: object has %d properties, less than %d", n, m)
+		}
+	}
+	if schema.MaxProperties != nil {
+		if n, m := min, *schema.MaxProperties; n > m {
+			return fmt.Errorf("maxProperties: object has %d properties, greater than %d", n, m)
+		}
+	}
+
+	hasProperty := func(prop string) bool {
+		return property(instance, prop).IsValid()
+	}
+
+	missingProperties := func(props []string) []string {
+		var missing []string
+		for _, p := range props {
+			if !hasProperty(p) {
+				missing = append(missing, p)
+			}
+		}
+		return missing
+	}
+
+	if schema.Required != nil {
+		if m := missingProperties(schema.Required); len(m) > 0 {
+			return fmt.Errorf("required: missing properties: %q", m)
+		}
+	}
+
+	if st.rs.draft == draft7 {
+		if schema.DependencyStrings != nil {
+			for dprop, dstrings := range schema.DependencyStrings {
+				if hasProperty(dprop) {
+					if m := missingProperties(dstrings); len(m) > 0 {
+						return fmt.Errorf("dependentRequired[%q]: missing properties %q", dprop, m)
+					}
+				}
+			}
+		}
+		if schema.DependencySchemas != nil {
+			for dprop, dschema := range schema.DependencySchemas {
+				if hasProperty(dprop) {
+					err := st.validate(instance, dschema, anns)
+					if err != nil {
+						return err
+					}
+				}
+			}
+		}
+	} else if st.rs.draft == draft2020 {
+		if schema.DependentRequired != nil {
+			// "Validation succeeds if, for each name that appears in both the instance
+			// and as a name within this keyword's value, every item in the corresponding
+			// array is also the name of a property in the instance." §6.5.4
+			for dprop, reqs := range schema.DependentRequired {
+				if hasProperty(dprop) {
+					if m := missingProperties(reqs); len(m) > 0 {
+						return fmt.Errorf("dependentRequired[%q]: missing properties %q", dprop, m)
+					}
+				}
+			}
+		}
+
+		// https://json-schema.org/draft/2020-12/json-schema-core#section-10.2.2.4
+		if schema.DependentSchemas != nil {
+			// This does not collect annotations, although it seems like it should.
+			for dprop, ss := range schema.DependentSchemas {
+				if hasProperty(dprop) {
+					// TODO: include dependentSchemas[dprop] in the errors.
+					err := st.validate(instance, ss, anns)
+					if err != nil {
+						return err
+					}
+				}
+			}
+		}
+	}
+
+	if schema.UnevaluatedProperties != nil && !anns.allProperties {
+		// This looks a lot like AdditionalProperties, but depends on in-place keywords like allOf
+		// in addition to sibling keywords.
+		for prop, val := range properties(instance) {
+			if !anns.evaluatedProperties[prop] {
+				if err := st.validateChild(val, schema.UnevaluatedProperties); err != nil {
+					return err
+				}
+			}
+		}
+		// The spec says the annotation should be the set of evaluated properties, but we can optimize
+		// by setting a single boolean, since after this succeeds all properties will be validated.
+		// See https://json-schema.slack.com/archives/CT7FF623C/p1745592564381459.
+		anns.allProperties = true
 	}
 	return nil
 }
