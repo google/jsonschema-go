@@ -346,6 +346,71 @@ func TestApplyDefaults(t *testing.T) {
 	}
 }
 
+func TestNamedStringMapKeys(t *testing.T) {
+	type key string
+
+	resolve := func(t *testing.T, s *Schema) *Resolved {
+		t.Helper()
+		rs, err := s.Resolve(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rs
+	}
+
+	t.Run("Validate", func(t *testing.T) {
+		object := any(map[string]any{"a": 1})
+		for _, tt := range []struct {
+			name   string
+			schema *Schema
+		}{
+			{"properties", &Schema{Properties: map[string]*Schema{"a": {Const: Ptr[any](1)}}}},
+			{"required", &Schema{Required: []string{"a"}}},
+			{"const", &Schema{Const: &object}},
+			{"enum", &Schema{Enum: []any{object}}},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				rs := resolve(t, tt.schema)
+				if err := rs.Validate(map[key]any{"a": 1}); err != nil {
+					t.Errorf("valid instance: %v", err)
+				}
+				// The instance has the wrong value for a, or no a.
+				bad := map[key]any{"a": 2}
+				if tt.name == "required" {
+					bad = map[key]any{"b": 1}
+				}
+				if err := rs.Validate(bad); err == nil {
+					t.Error("invalid instance: got nil, want error")
+				}
+			})
+		}
+	})
+
+	t.Run("ApplyDefaults", func(t *testing.T) {
+		rs := resolve(t, &Schema{
+			Properties: map[string]*Schema{
+				"missing": {Default: mustMarshal(1)},
+				"present": {Default: mustMarshal(1)},
+				"nested": {
+					Properties: map[string]*Schema{"a": {Default: mustMarshal(1)}},
+				},
+			},
+		})
+		got := map[key]any{"present": 2.0}
+		if err := rs.ApplyDefaults(&got); err != nil {
+			t.Fatal(err)
+		}
+		want := map[key]any{
+			"missing": 1.0,
+			"present": 2.0,
+			"nested":  map[string]any{"a": 1.0},
+		}
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Errorf("mismatch (-want, +got):\n%s", diff)
+		}
+	})
+}
+
 func TestApplyNestedDefaults(t *testing.T) {
 	base := &Schema{
 		Type: "object",

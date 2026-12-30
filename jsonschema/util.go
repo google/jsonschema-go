@@ -113,10 +113,16 @@ func equalValue(x, y reflect.Value) bool {
 		if x.UnsafePointer() == y.UnsafePointer() {
 			return true
 		}
+		yKeyType := y.Type().Key()
 		iter := x.MapRange()
 		for iter.Next() {
+			k := iter.Key()
+			// The key types may be different string types.
+			if k.Kind() == reflect.String && yKeyType.Kind() == reflect.String {
+				k = k.Convert(yKeyType)
+			}
 			vx := iter.Value()
-			vy := y.MapIndex(iter.Key())
+			vy := y.MapIndex(k)
 			if !vy.IsValid() || !equalValue(vx, vy) {
 				return false
 			}

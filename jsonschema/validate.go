@@ -794,6 +794,8 @@ func (st *state) applyDefaults(instancep reflect.Value, schema *Schema) (err err
 			val := property(instance, prop)
 			switch instance.Kind() {
 			case reflect.Map:
+				// The key type may be a named string type.
+				key := reflect.ValueOf(prop).Convert(instance.Type().Key())
 				// If there is a default for this property, and the map key is missing,
 				// set the map value to the default.
 				if subschemaDefault != nil && !val.IsValid() {
@@ -806,7 +808,7 @@ func (st *state) applyDefaults(instancep reflect.Value, schema *Schema) (err err
 					if err := st.applyDefaults(lvalue, subschema); err != nil {
 						return err
 					}
-					instance.SetMapIndex(reflect.ValueOf(prop), lvalue.Elem())
+					instance.SetMapIndex(key, lvalue.Elem())
 				} else if val.IsValid() {
 					// Recurse into an existing sub-instance.
 					// MapIndex returns a non-addressable value; copy into an addressable lvalue, recurse, then set back.
@@ -816,7 +818,7 @@ func (st *state) applyDefaults(instancep reflect.Value, schema *Schema) (err err
 					if err := st.applyDefaults(lvalue, subschema); err != nil {
 						return err
 					}
-					instance.SetMapIndex(reflect.ValueOf(prop), lvalue.Elem())
+					instance.SetMapIndex(key, lvalue.Elem())
 				} else if schemaHasDefaultsInProperties(subschema) {
 					// Property is missing, but descendants still have some defaults
 					// Create an empty container and recurse to populate
@@ -836,7 +838,7 @@ func (st *state) applyDefaults(instancep reflect.Value, schema *Schema) (err err
 						if err := st.applyDefaults(lvalue, subschema); err != nil {
 							return err
 						}
-						instance.SetMapIndex(reflect.ValueOf(prop), lvalue.Elem())
+						instance.SetMapIndex(key, lvalue.Elem())
 					}
 				}
 			case reflect.Struct:
@@ -878,7 +880,8 @@ func schemaHasDefaultsInProperties(s *Schema) bool {
 func property(v reflect.Value, name string) reflect.Value {
 	switch v.Kind() {
 	case reflect.Map:
-		return v.MapIndex(reflect.ValueOf(name))
+		// The key type may be a named string type.
+		return v.MapIndex(reflect.ValueOf(name).Convert(v.Type().Key()))
 	case reflect.Struct:
 		props := structPropertiesOf(v.Type())
 		// Ignore nonexistent properties.
