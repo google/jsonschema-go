@@ -372,12 +372,33 @@ func TestApplyNestedDefaults(t *testing.T) {
 		},
 	}
 
+	// Variant where B is required, so its default is ignored.
+	withRequired := &Schema{
+		Type: "object",
+		Properties: map[string]*Schema{
+			"A": {
+				Type: "object",
+				Properties: map[string]*Schema{
+					"B": {Type: "string", Default: mustMarshal("foo")},
+				},
+				Required: []string{"B"},
+			},
+		},
+	}
+
 	for _, tc := range []struct {
 		name      string
 		schema    *Schema
 		instancep any
 		want      any
 	}{
+		{
+			name:      "MapMissingParentRequired",
+			schema:    withRequired,
+			instancep: &map[string]any{},
+			// Adding an empty A would make the instance invalid.
+			want: map[string]any{},
+		},
 		{
 			name:      "MapMissingParent",
 			schema:    base,
