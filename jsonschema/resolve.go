@@ -98,6 +98,11 @@ type resolvedInfo struct {
 	// The set of required properties.
 	isRequired map[string]bool
 
+	// additionalPropertiesFalsy reports whether AdditionalProperties is the
+	// false schema. It is precomputed to avoid reflecting over the schema on
+	// every object validation.
+	additionalPropertiesFalsy bool
+
 	// Map from anchors to subschemas.
 	anchors map[string]anchorInfo
 }
@@ -394,6 +399,10 @@ func (s *Schema) checkLocal(report func(error), infos map[*Schema]*resolvedInfo,
 	}
 
 	info := infos[s]
+	if s.AdditionalProperties != nil && s.AdditionalProperties.Not != nil &&
+		reflect.ValueOf(*s.AdditionalProperties.Not).IsZero() {
+		info.additionalPropertiesFalsy = true
+	}
 
 	// Check and compile regexps.
 	if s.Pattern != "" {
