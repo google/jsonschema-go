@@ -8,6 +8,7 @@ package jsonschema
 
 import (
 	"encoding"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -17,10 +18,17 @@ import (
 	"reflect"
 	"regexp"
 	"slices"
+	"strings"
 	"time"
 )
 
 const debugEnv = "JSONSCHEMAGODEBUG"
+
+// debugSet reports whether setting, such as "typeschemasnull=1", is one of the
+// comma-separated settings in the JSONSCHEMAGODEBUG environment variable.
+func debugSet(setting string) bool {
+	return slices.Contains(strings.Split(os.Getenv(debugEnv), ","), setting)
+}
 
 // ForOptions are options for the [For] and [ForType] functions.
 type ForOptions struct {
@@ -64,6 +72,14 @@ type ForOptions struct {
 //   - Some types in the standard library that implement json.Marshaler
 //     translate to schemas that match the values to which they marshal.
 //     For example, [time.Time] translates to the schema for strings.
+//   - Other non-interface types that implement [encoding.TextMarshaler] but not
+//     [json.Marshaler] have schema type "string". As in [json.Marshal], methods
+//     with pointer receivers count only where the value is addressable: behind a
+//     pointer, in a slice, or in a field or array element of an addressable value.
+//     A struct that embeds a TextMarshaler usually implements the interface itself,
+//     and so has schema type "string" too.
+//     Only marshaling is considered: use [ForOptions.TypeSchemas] for a type that
+//     does not unmarshal from a string.
 //
 // For will return an error if there is a cycle in the types.
 //
@@ -87,7 +103,7 @@ func For[T any](opts *ForOptions) (*Schema, error) {
 	schemas := maps.Clone(initialSchemaMap)
 	// Add types from the options. They override the default ones.
 	maps.Copy(schemas, opts.TypeSchemas)
-	s, err := forType(reflect.TypeFor[T](), map[reflect.Type]bool{}, opts.IgnoreInvalidTypes, schemas)
+	s, err := forType(reflect.TypeFor[T](), map[reflect.Type]bool{}, false, opts.IgnoreInvalidTypes, schemas)
 	if err != nil {
 		var z T
 		return nil, fmt.Errorf("For[%T](): %w", z, err)
@@ -103,7 +119,7 @@ func ForType(t reflect.Type, opts *ForOptions) (*Schema, error) {
 	schemas := maps.Clone(initialSchemaMap)
 	// Add types from the options. They override the default ones.
 	maps.Copy(schemas, opts.TypeSchemas)
-	s, err := forType(t, map[reflect.Type]bool{}, opts.IgnoreInvalidTypes, schemas)
+	s, err := forType(t, map[reflect.Type]bool{}, false, opts.IgnoreInvalidTypes, schemas)
 	if err != nil {
 		return nil, fmt.Errorf("ForType(%s): %w", t, err)
 	}
@@ -115,12 +131,16 @@ func f64Ptr(f float64) *float64 {
 	return &f
 }
 
-func forType(t reflect.Type, seen map[reflect.Type]bool, ignore bool, schemas map[reflect.Type]*Schema) (*Schema, error) {
+// forType returns the schema for t. The addressable argument reports whether
+// [json.Marshal] would see an addressable value of type t, and so could call
+// methods with pointer receivers.
+func forType(t reflect.Type, seen map[reflect.Type]bool, addressable, ignore bool, schemas map[reflect.Type]*Schema) (*Schema, error) {
 	// Follow pointers: the schema for *T is almost the same as for T, except that
 	// an explicit JSON "null" is allowed for the pointer.
 	allowNull := false
 	for t.Kind() == reflect.Pointer {
 		allowNull = true
+		addressable = true
 		t = t.Elem()
 	}
 
@@ -134,9 +154,13 @@ func forType(t reflect.Type, seen map[reflect.Type]bool, ignore bool, schemas ma
 		defer delete(seen, t)
 	}
 
-	if s := schemas[t]; s != nil {
-		cloned := s.CloneSchemas()
-		if os.Getenv(debugEnv) != "typeschemasnull=1" && allowNull {
+	known := schemas[t]
+	if known == nil && marshalsAsText(t, addressable) {
+		known = &Schema{Type: "string"}
+	}
+	if known != nil {
+		cloned := known.CloneSchemas()
+		if !debugSet("typeschemasnull=1") && allowNull {
 			if cloned.Type != "" {
 				cloned.Types = []string{"null", cloned.Type}
 				cloned.Type = ""
@@ -207,7 +231,8 @@ func forType(t reflect.Type, seen map[reflect.Type]bool, ignore bool, schemas ma
 			return nil, fmt.Errorf("unsupported map key type %v", t.Key().Kind())
 		}
 		s.Type = "object"
-		s.AdditionalProperties, err = forType(t.Elem(), seen, ignore, schemas)
+		// Map values are never addressable.
+		s.AdditionalProperties, err = forType(t.Elem(), seen, false, ignore, schemas)
 		if err != nil {
 			return nil, fmt.Errorf("computing map value schema: %v", err)
 		}
@@ -217,12 +242,13 @@ func forType(t reflect.Type, seen map[reflect.Type]bool, ignore bool, schemas ma
 		}
 
 	case reflect.Slice, reflect.Array:
-		if os.Getenv(debugEnv) != "typeschemasnull=1" && t.Kind() == reflect.Slice {
+		if !debugSet("typeschemasnull=1") && t.Kind() == reflect.Slice {
 			s.Types = []string{"null", "array"}
 		} else {
 			s.Type = "array"
 		}
-		itemsSchema, err := forType(t.Elem(), seen, ignore, schemas)
+		// Slice elements are always addressable; array elements are if the array is.
+		itemsSchema, err := forType(t.Elem(), seen, addressable || t.Kind() == reflect.Slice, ignore, schemas)
 		if err != nil {
 			return nil, fmt.Errorf("computing element schema: %v", err)
 		}
@@ -318,7 +344,7 @@ func forType(t reflect.Type, seen map[reflect.Type]bool, ignore bool, schemas ma
 			if info.omit {
 				continue
 			}
-			fs, err := forType(field.Type, seen, ignore, schemas)
+			fs, err := forType(field.Type, seen, addressable || throughPointer(t, field.Index), ignore, schemas)
 			if err != nil {
 				return nil, err
 			}
@@ -379,6 +405,33 @@ func forType(t reflect.Type, seen map[reflect.Type]bool, ignore bool, schemas ma
 	return s, nil
 }
 
+// marshalsAsText reports whether [json.Marshal] encodes values of type t by
+// calling MarshalText. It never calls the method.
+func marshalsAsText(t reflect.Type, addressable bool) bool {
+	if t.Kind() == reflect.Interface || debugSet("notextmarshaler=1") {
+		return false
+	}
+	if addressable {
+		// The method set of *T includes that of T.
+		t = reflect.PointerTo(t)
+	}
+	// json.Marshal prefers MarshalJSON, whose output is unknown.
+	return t.Implements(reflect.TypeFor[encoding.TextMarshaler]()) &&
+		!t.Implements(reflect.TypeFor[json.Marshaler]())
+}
+
+// throughPointer reports whether the field of struct type t at index is promoted
+// through an embedded pointer, which makes it addressable.
+func throughPointer(t reflect.Type, index []int) bool {
+	for _, i := range index[:len(index)-1] {
+		t = t.Field(i).Type
+		if t.Kind() == reflect.Pointer {
+			return true
+		}
+	}
+	return false
+}
+
 // initialSchemaMap holds types from the standard library that have MarshalJSON methods.
 var initialSchemaMap = make(map[reflect.Type]*Schema)
 
@@ -386,7 +439,7 @@ func init() {
 	ss := &Schema{Type: "string"}
 	initialSchemaMap[reflect.TypeFor[time.Time]()] = ss
 	initialSchemaMap[reflect.TypeFor[slog.Level]()] = ss
-	if os.Getenv(debugEnv) == "typeschemasnull=1" {
+	if debugSet("typeschemasnull=1") {
 		initialSchemaMap[reflect.TypeFor[big.Int]()] = &Schema{Types: []string{"null", "string"}}
 	} else {
 		initialSchemaMap[reflect.TypeFor[big.Int]()] = ss
