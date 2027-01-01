@@ -43,7 +43,21 @@ func forType[T any](ignore bool) *jsonschema.Schema {
 	return s
 }
 
+type jsonByte byte
+
+func (*jsonByte) MarshalJSON() ([]byte, error) { return []byte("1"), nil }
+
+type textByte byte
+
+func (textByte) MarshalText() ([]byte, error) { return []byte("x"), nil }
+
+type jsonBytes []byte
+
+func (jsonBytes) MarshalJSON() ([]byte, error) { return []byte("[]"), nil }
+
 func TestFor(t *testing.T) {
+	type octet uint8
+	type data []octet
 	type schema = jsonschema.Schema
 
 	type S struct {
@@ -58,6 +72,7 @@ func TestFor(t *testing.T) {
 
 	f64Ptr := jsonschema.Ptr[float64]
 
+	byteString := &schema{Types: []string{"null", "string"}, ContentEncoding: "base64"}
 	tests := func(ignore bool) []test {
 		return []test{
 			{"string", forType[string](ignore), &schema{Type: "string"}},
@@ -102,6 +117,14 @@ func TestFor(t *testing.T) {
 			{"level", forType[slog.Level](ignore), &schema{Type: "string"}},
 			{"bigint", forType[big.Int](ignore), &schema{Type: "string"}},
 			{"bigint", forType[*big.Int](ignore), &schema{Types: []string{"null", "string"}}},
+			{"bytes", forType[[]byte](ignore), byteString},
+			{"named bytes", forType[data](ignore), byteString},
+			{"raw message", forType[json.RawMessage](ignore), &schema{}},
+			{"raw message pointer", forType[*json.RawMessage](ignore), &schema{}},
+			{"byte array", forType[[2]byte](ignore), &schema{
+				Type: "array", Items: forType[byte](ignore),
+				MinItems: jsonschema.Ptr(2), MaxItems: jsonschema.Ptr(2),
+			}},
 			{"int64slice", forType[[]int64](ignore), &schema{Types: []string{"null", "array"}, Items: &schema{Type: "integer"}}},
 			{"int64array", forType[[2]int64](ignore), &schema{Type: "array", Items: &schema{Type: "integer"}, MinItems: jsonschema.Ptr(2), MaxItems: jsonschema.Ptr(2)}},
 			{"custom", forType[custom](ignore), &schema{Type: "custom"}},
@@ -229,6 +252,23 @@ func TestFor(t *testing.T) {
 			t.Run(test.name, func(t *testing.T) { run(t, test) })
 		}
 	})
+}
+
+func TestByteSliceMarshalers(t *testing.T) {
+	// encoding/json encodes these as arrays, even for a pointer receiver.
+	for _, typ := range []reflect.Type{
+		reflect.TypeFor[[]jsonByte](),
+		reflect.TypeFor[[]textByte](),
+		reflect.TypeFor[jsonBytes](),
+	} {
+		s, err := jsonschema.ForType(typ, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s.Items == nil || s.ContentEncoding != "" {
+			t.Errorf("ForType(%v) = %+v, want an array schema", typ, s)
+		}
+	}
 }
 
 func TestForType(t *testing.T) {
