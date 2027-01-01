@@ -8,6 +8,7 @@ package jsonschema
 
 import (
 	"encoding"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -53,7 +54,8 @@ type ForOptions struct {
 //   - Signed and unsigned integer types have schema type "integer".
 //   - Floating point types have schema type "number".
 //   - Slices and arrays have schema type "array", and a corresponding schema
-//     for items.
+//     for items. Byte slices encoded by [encoding/json] as base64 strings
+//     instead have schema type "string" with contentEncoding "base64".
 //   - Maps with string key have schema type "object", and corresponding
 //     schema for additionalProperties.
 //   - Structs have schema type "object", and disallow additionalProperties.
@@ -63,7 +65,8 @@ type ForOptions struct {
 //     For structs, the PropertyOrder will be set to the field order.
 //   - Some types in the standard library that implement json.Marshaler
 //     translate to schemas that match the values to which they marshal.
-//     For example, [time.Time] translates to the schema for strings.
+//     For example, [time.Time] translates to the schema for strings and
+//     [json.RawMessage] accepts any JSON value.
 //
 // For will return an error if there is a cycle in the types.
 //
@@ -216,12 +219,22 @@ func forType(t reflect.Type, seen map[reflect.Type]bool, ignore bool, schemas ma
 			return nil, nil
 		}
 
-	case reflect.Slice, reflect.Array:
-		if os.Getenv(debugEnv) != "typeschemasnull=1" && t.Kind() == reflect.Slice {
-			s.Types = []string{"null", "array"}
-		} else {
-			s.Type = "array"
+	case reflect.Slice:
+		if t == reflect.TypeFor[json.RawMessage]() {
+			// A raw message can contain any JSON value, including null.
+			break
 		}
+		allowNull = allowNull || os.Getenv(debugEnv) != "typeschemasnull=1"
+		// encoding/json encodes byte slices as base64 unless the slice
+		// or its elements provide their own marshaling methods.
+		if t.Elem().Kind() == reflect.Uint8 && !hasMarshaler(t) && !hasMarshaler(t.Elem()) {
+			s.Type = "string"
+			s.ContentEncoding = "base64"
+			break
+		}
+		fallthrough
+	case reflect.Array:
+		s.Type = "array"
 		itemsSchema, err := forType(t.Elem(), seen, ignore, schemas)
 		if err != nil {
 			return nil, fmt.Errorf("computing element schema: %v", err)
@@ -377,6 +390,12 @@ func forType(t reflect.Type, seen map[reflect.Type]bool, ignore bool, schemas ma
 		s.Type = ""
 	}
 	return s, nil
+}
+
+func hasMarshaler(t reflect.Type) bool {
+	// The pointer's method set includes methods with value receivers.
+	p := reflect.PointerTo(t)
+	return p.Implements(reflect.TypeFor[json.Marshaler]()) || p.Implements(reflect.TypeFor[encoding.TextMarshaler]())
 }
 
 // initialSchemaMap holds types from the standard library that have MarshalJSON methods.
